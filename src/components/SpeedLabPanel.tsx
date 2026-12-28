@@ -109,9 +109,9 @@ export function SpeedLabPanel({
     <div className="speed-lab-grid">
       <div className="setup-card">
         <div className="card-header">
-          <span>
-            <Gauge size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-            Speed Lab (Browser Python Benchmark)
+          <span className="section-pill">
+            <Gauge size={14} />
+            SPEED LAB (BROWSER PYTHON BENCHMARK)
           </span>
           <button
             className="btn btn-primary"
@@ -147,22 +147,23 @@ export function SpeedLabPanel({
             {timings.length > 0 ? (
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={timings}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#263248" />
-                  <XAxis dataKey="n" stroke="#93a4bd" fontSize={12} />
-                  <YAxis stroke="#93a4bd" fontSize={12} unit=" ms" />
+                  <CartesianGrid strokeDasharray="3 3" stroke="#d4d4d8" />
+                  <XAxis dataKey="n" stroke="#171717" fontSize={12} />
+                  <YAxis stroke="#171717" fontSize={12} unit=" ms" />
                   <Tooltip
                     contentStyle={{
-                      background: '#131a26',
-                      border: '1px solid #263248',
-                      borderRadius: 8,
+                      background: '#ffffff',
+                      border: '2px solid #171717',
+                      borderRadius: 10,
+                      boxShadow: '3px 3px 0px #171717',
                     }}
                   />
                   <Line
                     type="monotone"
                     dataKey="durationMs"
-                    stroke="#3b82f6"
-                    strokeWidth={2}
-                    dot={{ r: 4 }}
+                    stroke="#a855f7"
+                    strokeWidth={3}
+                    dot={{ r: 5, fill: '#ffe500', stroke: '#171717', strokeWidth: 2 }}
                   />
                 </LineChart>
               </ResponsiveContainer>
@@ -177,7 +178,7 @@ export function SpeedLabPanel({
 
       <div className="setup-card">
         <div className="card-header">
-          <span>Extrapolate to Max Constraints</span>
+          <span className="section-pill">EXTRAPOLATE TO MAX CONSTRAINTS</span>
         </div>
         <div className="card-body">
           <label className="field-label">

@@ -1,17 +1,20 @@
 :root {
-  color-scheme: dark;
-  --bg: #0b0f17;
-  --surface: #131a26;
-  --surface-2: #1a2333;
-  --border: #263248;
-  --text: #e6edf7;
-  --muted: #93a4bd;
-  --accent: #3b82f6;
-  --accent-hover: #2563eb;
-  --green: #22c55e;
-  --red: #ef4444;
-  --amber: #f59e0b;
-  font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  color-scheme: light;
+  --bg: #fafaf5;
+  --surface: #ffffff;
+  --surface-2: #f4f4ee;
+  --ink: #171717;
+  --muted: #525252;
+  --yellow: #ffe500;
+  --yellow-hover: #f5dc00;
+  --purple: #a855f7;
+  --blue: #38bdf8;
+  --green: #34d399;
+  --coral: #ff665a;
+  --shadow: 4px 4px 0px #171717;
+  --shadow-sm: 2px 2px 0px #171717;
+  --radius: 14px;
+  font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
 }
 
 * {
@@ -20,8 +23,10 @@
 
 body {
   margin: 0;
-  background: var(--bg);
-  color: var(--text);
+  background-color: var(--bg);
+  background-image: radial-gradient(rgba(23, 23, 23, 0.14) 1px, transparent 1px);
+  background-size: 18px 18px;
+  color: var(--ink);
   min-height: 100vh;
 }
 
@@ -30,6 +35,15 @@ button {
   cursor: pointer;
 }
 
-textarea, input, select {
+textarea,
+input,
+select {
   font: inherit;
+  color: var(--ink);
+}
+
+code,
+pre,
+.mono {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }

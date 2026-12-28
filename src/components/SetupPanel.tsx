@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { RefreshCw, Plus, Trash2, Wand2, ArrowRight } from 'lucide-react';
+import { RefreshCw, Plus, Trash2, Wand2, ArrowRight, Check } from 'lucide-react';
 import {
   type ConstraintSchema,
   type InputFieldSchema,
@@ -100,11 +100,13 @@ export function SetupPanel({
     onSchemaChange({ fields: schema.fields.filter((f) => f.id !== id) });
   };
 
+  const sampleLines = liveSample ? liveSample.split('\n') : [];
+
   return (
     <div className="setup-grid">
       <div className="setup-card">
         <div className="card-header">
-          <span>1. Problem Details</span>
+          <span className="section-pill">1. PROBLEM DETAILS</span>
         </div>
         <div className="card-body">
           <label className="field-label">
@@ -132,7 +134,7 @@ export function SetupPanel({
             </label>
             <button
               type="button"
-              className="btn btn-secondary"
+              className="btn btn-purple"
               onClick={handleParseConstraints}
               title="Extract ranges from constraints text"
             >
@@ -161,7 +163,7 @@ export function SetupPanel({
             </label>
           </div>
 
-          <label className="field-label" style={{ maxWidth: 180 }}>
+          <label className="field-label" style={{ maxWidth: 200 }}>
             Time Limit (seconds)
             <input
               type="number"
@@ -179,12 +181,16 @@ export function SetupPanel({
 
       <div className="setup-card">
         <div className="card-header">
-          <span>2. Input Schema &amp; Live Generator</span>
+          <span className="section-pill">2. INPUT SCHEMA &amp; LIVE GENERATOR</span>
           <div className="chip-group">
             <button type="button" className="chip-btn" onClick={() => addField('int')}>
               <Plus size={13} /> Int
             </button>
-            <button type="button" className="chip-btn" onClick={() => addField('array')}>
+            <button
+              type="button"
+              className="chip-btn chip-btn-purple"
+              onClick={() => addField('array')}
+            >
               <Plus size={13} /> Array
             </button>
             <button type="button" className="chip-btn" onClick={() => addField('string')}>
@@ -293,6 +299,7 @@ export function SetupPanel({
                         updateField(field.id, { includeNPrefix: !field.includeNPrefix })
                       }
                     >
+                      {field.includeNPrefix && <Check size={14} />}
                       Print n first
                     </button>
                     <button
@@ -302,6 +309,7 @@ export function SetupPanel({
                         updateField(field.id, { allowDuplicates: !field.allowDuplicates })
                       }
                     >
+                      {field.allowDuplicates && <Check size={14} />}
                       Allow duplicates
                     </button>
                   </div>
@@ -360,6 +368,7 @@ export function SetupPanel({
                           updateField(field.id, { includeNPrefix: !field.includeNPrefix })
                         }
                       >
+                        {field.includeNPrefix && <Check size={14} />}
                         Print n first
                       </button>
                     </div>
@@ -380,12 +389,36 @@ export function SetupPanel({
                 <RefreshCw size={13} /> Regenerate
               </button>
             </div>
-            <pre className="live-preview-pre">{liveSample || '(empty)'}</pre>
+            <div className="token-chips-wrap">
+              {sampleLines.length === 0 ? (
+                <span className="muted">(empty)</span>
+              ) : (
+                sampleLines.map((line, lineIdx) => {
+                  const tokens = line.trim().split(/\s+/).filter(Boolean);
+                  if (tokens.length <= 1) {
+                    return (
+                      <div key={lineIdx} className="token-row mono" style={{ fontWeight: 700 }}>
+                        {line}
+                      </div>
+                    );
+                  }
+                  return (
+                    <div key={lineIdx} className="token-row">
+                      {tokens.map((tok, tIdx) => (
+                        <span key={tIdx} className={`num-chip chip-c${tIdx % 5}`}>
+                          {tok}
+                        </span>
+                      ))}
+                    </div>
+                  );
+                })
+              )}
+            </div>
           </div>
 
-          <button type="button" className="btn btn-primary" onClick={onGoToArena}>
+          <button type="button" className="btn btn-primary btn-lg" onClick={onGoToArena}>
             Go to Arena
-            <ArrowRight size={16} />
+            <ArrowRight size={18} />
           </button>
         </div>
       </div>

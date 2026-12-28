@@ -4,7 +4,6 @@ import { motion } from 'framer-motion';
 import {
   Play,
   Square,
-  Sparkles,
   CheckCircle2,
   XCircle,
   Loader2,
@@ -19,6 +18,7 @@ import {
   Gauge,
   History,
   BookmarkPlus,
+  RotateCcw,
 } from 'lucide-react';
 import { pyodideRunner, type RunResult, type WorkerStatus } from './lib/pyodideRunner';
 import {
@@ -335,38 +335,43 @@ export function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="brand">
-          <span className="brand-title">Break My Code</span>
-          <nav className="tab-nav">
-            <button
-              className={`tab-btn ${activeTab === 'setup' ? 'active' : ''}`}
-              onClick={() => setActiveTab('setup')}
-            >
-              <Sliders size={14} />
-              Setup
-            </button>
-            <button
-              className={`tab-btn ${activeTab === 'arena' ? 'active' : ''}`}
-              onClick={() => setActiveTab('arena')}
-            >
-              <Code2 size={14} />
-              Arena
-            </button>
-            <button
-              className={`tab-btn ${activeTab === 'speed' ? 'active' : ''}`}
-              onClick={() => setActiveTab('speed')}
-            >
-              <Gauge size={14} />
-              Speed Lab
-            </button>
-            <button
-              className={`tab-btn ${activeTab === 'patterns' ? 'active' : ''}`}
-              onClick={() => setActiveTab('patterns')}
-            >
-              <History size={14} />
-              My Patterns
-            </button>
-          </nav>
+          <div className="brand-icon">&lt;/&gt;</div>
+          <div className="brand-text">
+            <span className="brand-title">Break My Code</span>
+            <span className="brand-sub">SyntaxHacks 2026 · Debugging Playground</span>
+          </div>
         </div>
+
+        <nav className="tab-nav">
+          <button
+            className={`tab-btn ${activeTab === 'setup' ? 'active' : ''}`}
+            onClick={() => setActiveTab('setup')}
+          >
+            <Sliders size={14} />
+            01 Setup
+          </button>
+          <button
+            className={`tab-btn ${activeTab === 'arena' ? 'active' : ''}`}
+            onClick={() => setActiveTab('arena')}
+          >
+            <Code2 size={14} />
+            02 Arena
+          </button>
+          <button
+            className={`tab-btn ${activeTab === 'speed' ? 'active' : ''}`}
+            onClick={() => setActiveTab('speed')}
+          >
+            <Gauge size={14} />
+            03 Speed Lab
+          </button>
+          <button
+            className={`tab-btn ${activeTab === 'patterns' ? 'active' : ''}`}
+            onClick={() => setActiveTab('patterns')}
+          >
+            <History size={14} />
+            04 My Patterns
+          </button>
+        </nav>
 
         <div className="topbar-actions">
           <div className={`status-pill status-${workerStatus}`}>
@@ -381,12 +386,32 @@ export function App() {
             </span>
           </div>
 
-          <button className="btn btn-secondary" onClick={handleLoadBuggyExample}>
-            <Sparkles size={15} />
+          <button className="btn btn-coral" onClick={handleLoadBuggyExample}>
+            <Zap size={15} />
             Try a buggy example
+          </button>
+
+          <button
+            className="btn btn-secondary"
+            onClick={() => {
+              setTestTiles([]);
+              setShrinkSteps([]);
+              setAutopsy(null);
+              setUserResult(null);
+              setRefResult(null);
+              setCoachResponses({});
+              setCoachError(null);
+            }}
+          >
+            <RotateCcw size={14} />
+            Reset
           </button>
         </div>
       </header>
+
+      <div className="pitch-banner">
+        “Don’t just tell me it’s wrong. Show me the smallest case that proves it.”
+      </div>
 
       {workerError && (
         <div className="banner-error">
@@ -520,7 +545,7 @@ export function App() {
                     </button>
                   </>
                 ) : (
-                  <button className="btn btn-danger" onClick={handleStop}>
+                  <button className="btn btn-coral" onClick={handleStop}>
                     <Square size={16} />
                     Stop
                   </button>
@@ -559,13 +584,19 @@ export function App() {
                 <div className="results-header">
                   <h2>
                     <Shrink size={16} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                    Shrinker
+                    Shrinker ({shrinkSteps.length} {shrinkSteps.length === 1 ? 'step' : 'steps'})
                   </h2>
                   {isShrinking && (
-                    <span className="muted" style={{ fontSize: '0.85rem' }}>
-                      Shrinking failing input…
+                    <span className="status-pill status-loading">
+                      <Loader2 size={13} className="spin" /> Shrinking failing input…
                     </span>
                   )}
+                </div>
+                <div className="shrink-progress-bar">
+                  <div
+                    className="shrink-progress-fill"
+                    style={{ width: isShrinking ? '65%' : '100%' }}
+                  />
                 </div>
                 <div className="shrink-steps-list">
                   {shrinkSteps.map((s) => (
