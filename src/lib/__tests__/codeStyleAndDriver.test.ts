@@ -7,6 +7,7 @@ import {
   buildLeetCodeDriver,
   buildPythonLeetCodeDriver,
 } from '../driverGenerator';
+import { reorderJavaForSingleFileRunner } from '../javaReorder';
 
 describe('codeStyle detection', () => {
   it('detects Codeforces vs LeetCode styles across languages', () => {
@@ -122,6 +123,16 @@ describe('extractMethodSignature and Python LeetCode driver', () => {
     expect(javaDriver.wrappedCode).toContain('public class Main');
     expect(javaDriver.wrappedCode).not.toContain('public class Solution');
 
+    // Enforce single-file launcher order: imports -> Main -> main() -> JsonParser -> Solution
+    const mainPos = javaDriver.wrappedCode.indexOf('public class Main');
+    const mainFnPos = javaDriver.wrappedCode.indexOf('public static void main(');
+    const jsonParserPos = javaDriver.wrappedCode.indexOf('static final class JsonParser');
+    const solutionPos = javaDriver.wrappedCode.indexOf('class Solution');
+    expect(mainPos).toBeGreaterThan(-1);
+    expect(mainPos).toBeLessThan(mainFnPos);
+    expect(mainFnPos).toBeLessThan(jsonParserPos);
+    expect(jsonParserPos).toBeLessThan(solutionPos);
+
     const jsSig = extractMethodSignature(
       '/**\n * @param {number[]} nums\n * @return {number}\n */\nvar solve = function(nums) { return 0; };',
       'javascript'
@@ -129,5 +140,40 @@ describe('extractMethodSignature and Python LeetCode driver', () => {
     const jsDriver = buildLeetCodeDriver('var solve = function(nums) { return 0; };', 'javascript', jsSig);
     expect(jsDriver.supported).toBe(true);
     expect(jsDriver.wrappedCode).toContain('__bmcDriverMain');
+  });
+
+  it('safely reorders Java Codeforces files with helper classes before Main and nested classes above main()', () => {
+    const raw = `import java.io.*;
+import java.util.*;
+
+// Helper scanner before Main containing "{ class Fake }" inside comment/string
+class FastScanner {
+    String note = "class NotAClass { }";
+    int readOne(Scanner sc) { return sc.nextInt(); }
+}
+
+public class Main {
+    static class Pair {
+        int a, b;
+        Pair(int a, int b) { this.a = a; this.b = b; }
+    }
+    static final int OFFSET = 10;
+    public static void main(String[] args) {
+        Scanner sc = new Scanner(System.in);
+        FastScanner fs = new FastScanner();
+        Pair p = new Pair(fs.readOne(sc), fs.readOne(sc));
+        System.out.println(p.a + p.b + OFFSET);
+    }
+}`;
+    const reordered = reorderJavaForSingleFileRunner(raw);
+    const idxMain = reordered.indexOf('public class Main');
+    const idxFastScanner = reordered.indexOf('class FastScanner');
+    const idxMainFn = reordered.indexOf('public static void main(');
+    const idxNestedPair = reordered.indexOf('static class Pair');
+    expect(idxMain).toBeGreaterThan(-1);
+    expect(idxMain).toBeLessThan(idxFastScanner);
+    expect(idxMainFn).toBeGreaterThan(idxMain);
+    expect(idxMainFn).toBeLessThan(idxNestedPair);
+    expect(reordered).toContain('static final int OFFSET = 10;');
   });
 });

@@ -230,12 +230,21 @@ export function buildJavaLeetCodeDriver(
 
   const wrappedCode = `${uniqueImports}
 
-${nodeDefs.join('\n')}
-
-${cleanUserCode}
-
 public class Main {
     private static final String[] PARAM_TYPES = new String[]{${paramTypesArrayLiteral}};
+
+    public static void main(String[] args) throws Exception {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int read;
+        while ((read = System.in.read(buf)) != -1) {
+            baos.write(buf, 0, read);
+        }
+        String rawStdin = baos.toString("UTF-8");
+        List<Object> rawArgs = __bmcParseArgs(rawStdin, PARAM_TYPES);
+${argDecls.join('\n')}
+${execAndPrint}
+    }
 
     static final class JsonParser {
         private final String s;
@@ -687,20 +696,11 @@ ${needsListNode ? '        if (typ.equals("ListNode")) { val = __bmcFromListNode
         }
         return __bmcToJson(val);
     }
-
-    public static void main(String[] args) throws Exception {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        byte[] buf = new byte[4096];
-        int read;
-        while ((read = System.in.read(buf)) != -1) {
-            baos.write(buf, 0, read);
-        }
-        String rawStdin = baos.toString("UTF-8");
-        List<Object> rawArgs = __bmcParseArgs(rawStdin, PARAM_TYPES);
-${argDecls.join('\n')}
-${execAndPrint}
-    }
 }
+
+${nodeDefs.join('\n')}
+
+${cleanUserCode}
 `;
 
   return { supported: true, wrappedCode };

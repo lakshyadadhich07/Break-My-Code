@@ -1,5 +1,6 @@
 // Serverless Judge0 proxy & batch execution handler.
 // Keeps JUDGE0_API_URL and JUDGE0_API_KEY strictly on the server.
+import { reorderJavaForSingleFileRunner } from '../src/lib/javaReorder.ts';
 
 type SupportedLanguage = 'python' | 'cpp' | 'java' | 'javascript';
 
@@ -334,11 +335,13 @@ export default async function handler(req: ReqLike, res: ResLike) {
   try {
     const langIds = await resolveLanguageIds(baseUrl, headers);
     const languageId = langIds[language];
+    const normalizedCode =
+      language === 'java' ? reorderJavaForSingleFileRunner(code) : code;
 
     const submissionsPayload = {
       submissions: cases.map((c) => ({
         language_id: languageId,
-        source_code: encodeBase64(code),
+        source_code: encodeBase64(normalizedCode),
         stdin: encodeBase64(c.stdin),
         cpu_time_limit: cpuTimeLimit,
         wall_time_limit: wallTimeLimit,

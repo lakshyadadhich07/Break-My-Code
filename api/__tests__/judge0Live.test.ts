@@ -87,7 +87,34 @@ class Main {
     expect(lcRes.status).toBe(200);
     expect(lcRes.body.results?.[0].error).toBeNull();
     expect(lcRes.body.results?.[0].stdout.trim()).toBe('[0,1]');
-  }, 30_000);
+
+    // Codeforces Java with FastScanner before Main and a nested helper class inside Main above main()
+    const cfWithHelpers = `import java.io.*;
+import java.util.*;
+
+class FastScanner {
+    private final Scanner sc = new Scanner(System.in);
+    int nextInt() { return sc.nextInt(); }
+}
+
+public class Main {
+    static class Pair {
+        int a, b;
+        Pair(int a, int b) { this.a = a; this.b = b; }
+        int sum() { return a + b; }
+    }
+    static final int BONUS = 2;
+    public static void main(String[] args) {
+        FastScanner fs = new FastScanner();
+        Pair p = new Pair(fs.nextInt(), fs.nextInt());
+        System.out.println(p.sum() + BONUS);
+    }
+}`;
+    const helperRes = await callServerJudge0('java', cfWithHelpers, '19 21');
+    expect(helperRes.status).toBe(200);
+    expect(helperRes.body.results?.[0].error).toBeNull();
+    expect(helperRes.body.results?.[0].stdout.trim()).toBe('42');
+  }, 45_000);
 
   // 2. C++ SECOND (Codeforces + LeetCode class Solution driver)
   it('2. runs C++ Codeforces and C++ LeetCode driver via Judge0', async () => {
