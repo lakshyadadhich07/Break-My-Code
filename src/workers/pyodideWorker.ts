@@ -78,7 +78,7 @@ _orig_stdin = sys.stdin
 _orig_stdout = sys.stdout
 _orig_stderr = sys.stderr
 
-sys.stdin = io.StringIO(__bmc_stdin__)
+sys.stdin = io.TextIOWrapper(io.BytesIO(__bmc_stdin__.encode("utf-8")), encoding="utf-8")
 _out = io.StringIO()
 _err = io.StringIO()
 sys.stdout = _out
@@ -88,6 +88,9 @@ _error_msg = None
 try:
     _ns = {"__name__": "__main__"}
     exec(compile(__bmc_code__, "<user_code>", "exec"), _ns)
+except SystemExit as _se:
+    if _se.code not in (None, 0):
+        _error_msg = f"Program exited with code {_se.code}"
 except Exception:
     _error_msg = traceback.format_exc()
 finally:

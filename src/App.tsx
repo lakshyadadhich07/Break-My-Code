@@ -16,12 +16,19 @@ import {
   ArrowLeft,
 } from 'lucide-react';
 import { pyodideRunner, type RunResult, type WorkerStatus } from './lib/pyodideRunner';
+import { Judge0QuotaError, judge0Runner } from './lib/judge0Client';
 import {
-  type ConstraintSchema,
-  generateInputFromSchema,
-  generateTestSuite,
-  parseConstraintsHeuristic,
-} from './lib/schema';
+  detectCodeStyle,
+  extractMethodSignature,
+} from './lib/codeStyle';
+import { buildLeetCodeDriver } from './lib/driverGenerator';
+import {
+  ERROR_CATEGORY_LABELS,
+  type ErrorCategory,
+  type FailureEvidence,
+  classifyErrorCategory,
+  getShrinkFailureSignature,
+} from './lib/errorClassifier';
 import { shrinkFailingInput, type ShrinkStep } from './lib/shrinker';
 import { requestCoach, type CoachMode, type CoachResponse } from './lib/aiCoach';
 import {
@@ -31,15 +38,24 @@ import {
   clearHistory,
 } from './lib/history';
 import {
+  EMPTY_OUTPUT_MESSAGE,
+  type OutputCheckerFn,
   classifyComparisonResult,
   evaluateCaseWithReference,
 } from './lib/testRunner';
+import {
+  generateValidatedSuite,
+  requestTestPlan,
+  runCheckerInWorker,
+  runValidatorInWorker,
+} from './lib/testPlanner';
 import { extractQuestionDetails } from './lib/questionExtractor';
 import {
   BUGGY_EXAMPLE_STATE,
   type ProblemInputState,
+  type SupportedLanguage,
+  type TestPlan,
   type WorkflowStep,
-  getLanguageLabel,
   getStarterCode,
 } from './lib/types';
 import { AddCodeScreen } from './components/AddCodeScreen';
@@ -47,15 +63,17 @@ import { SpeedLabPanel } from './components/SpeedLabPanel';
 import { PatternsPanel } from './components/PatternsPanel';
 import './App.css';
 
-const INTERNAL_GENERATOR_SEED = 42;
-
 const INITIAL_INPUT_STATE: ProblemInputState = {
   title: 'Custom Problem',
-  studentCode: getStarterCode('python', 'student'),
+  studentCode: getStarterCode('python', 'student', 'codeforces'),
   studentLang: 'python',
+  studentStyle: 'codeforces',
+  studentStyleManual: false,
   mode: 'correct_code',
-  correctCode: getStarterCode('python', 'correct'),
+  correctCode: getStarterCode('python', 'correct', 'codeforces'),
   correctLang: 'python',
+  correctStyle: 'codeforces',
+  correctStyleManual: false,
   questionText: '',
   inputFormatAndConstraints: '',
   outputFormat: '',
@@ -64,6 +82,9 @@ const INITIAL_INPUT_STATE: ProblemInputState = {
   questionConfirmed: false,
   ambiguities: [],
   examplesDetected: false,
+  methodSignature: null,
+  signatureConfirmed: false,
+  demoTestPlan: null,
 };
 
 interface TestTile {
@@ -71,14 +92,15 @@ interface TestTile {
   label: string;
   kind: 'edge' | 'random';
   stdin: string;
-  status: 'pending' | 'running' | 'pass' | 'fail';
+  status: 'pending' | 'running' | 'pass' | 'fail' | 'empty_output';
 }
 
 interface AutopsyState {
   smallestStdin: string;
   userResult: RunResult;
   refResult: RunResult;
-  inferredCategory: 'boundary' | 'off by one';
+  category: ErrorCategory;
+  categoryReason: string;
 }
 
 interface ReferenceProblemState {
@@ -87,36 +109,176 @@ interface ReferenceProblemState {
   refResult: RunResult;
 }
 
-function buildInternalSchema(constraintsText: string): ConstraintSchema {
-  const parsed = parseConstraintsHeuristic(constraintsText);
-  return {
-    fields: [
-      {
-        id: 'arr-1',
-        name: 'nums',
-        type: 'array',
-        lengthMin: parsed.lengthMin ?? 1,
-        lengthMax: parsed.lengthMax ?? 20,
-        valMin: parsed.valMin ?? -20,
-        valMax: parsed.valMax ?? 20,
-        includeNPrefix: true,
-        allowDuplicates: true,
-      },
-    ],
-  };
-}
-
 const STEPS: Array<{ id: WorkflowStep; num: string; label: string }> = [
   { id: 'add_code', num: '1', label: 'Add code' },
   { id: 'break_it', num: '2', label: 'Break it' },
   { id: 'understand', num: '3', label: 'Understand' },
 ];
 
+function resolveExecutablePrograms(state: ProblemInputState): {
+  ok: boolean;
+  studentExecCode: string;
+  studentLang: SupportedLanguage;
+  refExecCode: string;
+  refLang: SupportedLanguage;
+  error?: string;
+} {
+  let studentExecCode = state.studentCode;
+  if (state.studentStyle === 'leetcode') {
+    const sig =
+      state.methodSignature ??
+      extractMethodSignature(state.studentCode, state.studentLang, state.outputFormat);
+    if (!sig) {
+      return {
+        ok: false,
+        studentExecCode: '',
+        studentLang: state.studentLang,
+        refExecCode: '',
+        refLang: state.correctLang,
+        error: 'Could not extract a LeetCode method signature from your code.',
+      };
+    }
+    const built = buildLeetCodeDriver(state.studentCode, state.studentLang, sig);
+    if (!built.supported) {
+      return {
+        ok: false,
+        studentExecCode: '',
+        studentLang: state.studentLang,
+        refExecCode: '',
+        refLang: state.correctLang,
+        error: built.unsupportedReason || 'Unsupported LeetCode signature.',
+      };
+    }
+    studentExecCode = built.wrappedCode;
+  }
+
+  if (state.mode === 'full_question') {
+    return {
+      ok: false,
+      studentExecCode,
+      studentLang: state.studentLang,
+      refExecCode: '',
+      refLang: state.correctLang,
+      error:
+        'Full-question brute-force comparison will be enabled in Phase 4. Switch to "I have correct code" or click "Try a buggy example".',
+    };
+  }
+
+  let refExecCode = state.correctCode;
+  if (state.correctStyle === 'leetcode') {
+    const detectedRefSig = extractMethodSignature(
+      state.correctCode,
+      state.correctLang,
+      state.outputFormat
+    );
+    const sig =
+      detectedRefSig && detectedRefSig.unsupportedTypes.length === 0
+        ? detectedRefSig
+        : state.methodSignature;
+    if (!sig) {
+      return {
+        ok: false,
+        studentExecCode,
+        studentLang: state.studentLang,
+        refExecCode: '',
+        refLang: state.correctLang,
+        error: 'Could not extract a LeetCode method signature from the working code.',
+      };
+    }
+    const builtRef = buildLeetCodeDriver(state.correctCode, state.correctLang, sig);
+    if (!builtRef.supported) {
+      return {
+        ok: false,
+        studentExecCode,
+        studentLang: state.studentLang,
+        refExecCode: '',
+        refLang: state.correctLang,
+        error: builtRef.unsupportedReason || 'Unsupported working-code LeetCode signature.',
+      };
+    }
+    refExecCode = builtRef.wrappedCode;
+  }
+
+  return {
+    ok: true,
+    studentExecCode,
+    studentLang: state.studentLang,
+    refExecCode,
+    refLang: state.correctLang,
+  };
+}
+
+async function compileProgram(
+  lang: SupportedLanguage,
+  code: string,
+  timeLimitSec: number,
+  signal?: AbortSignal
+): Promise<RunResult> {
+  if (lang === 'python') {
+    const syntaxCheck = `import sys\ntry:\n    compile(${JSON.stringify(code)}, "<solution>", "exec")\nexcept SyntaxError as e:\n    print(f"SyntaxError: {e}", file=sys.stderr)\n    sys.exit(1)\n`;
+    const res = await pyodideRunner.run(syntaxCheck, '', 2000, signal);
+    if (res.cancelled) return res;
+    if (res.error || res.stderr.trim()) {
+      return {
+        ...res,
+        compileError: true,
+        error: res.stderr.trim() || res.error || 'Python syntax error',
+      };
+    }
+    return res;
+  }
+
+  return judge0Runner.compile(lang, code, timeLimitSec, signal);
+}
+
+async function runSingleProgram(
+  lang: SupportedLanguage,
+  code: string,
+  stdin: string,
+  timeLimitSec: number,
+  signal?: AbortSignal
+): Promise<RunResult> {
+  if (lang === 'python') {
+    return pyodideRunner.run(
+      code,
+      stdin,
+      Math.max(250, Math.round(timeLimitSec * 1000)),
+      signal
+    );
+  }
+  return judge0Runner.runOne(lang, code, stdin, timeLimitSec, signal);
+}
+
+async function runBatchProgram(
+  lang: SupportedLanguage,
+  code: string,
+  stdins: string[],
+  timeLimitSec: number,
+  signal?: AbortSignal
+): Promise<RunResult[]> {
+  if (lang === 'python') {
+    const out: RunResult[] = [];
+    const limitMs = Math.max(250, Math.round(timeLimitSec * 1000));
+    for (const s of stdins) {
+      if (signal?.aborted) break;
+      out.push(await pyodideRunner.run(code, s, limitMs, signal));
+    }
+    return out;
+  }
+  return judge0Runner.runBatch(languageOrThrow(lang), code, stdins, timeLimitSec, signal);
+}
+
+function languageOrThrow(lang: SupportedLanguage): SupportedLanguage {
+  return lang;
+}
+
 export function App() {
   const [step, setStep] = useState<WorkflowStep>('add_code');
   const [inputState, setInputState] = useState<ProblemInputState>(INITIAL_INPUT_STATE);
+  const [activePlan, setActivePlan] = useState<TestPlan | null>(null);
 
   const [isExtracting, setIsExtracting] = useState(false);
+  const [isPlanning, setIsPlanning] = useState(false);
   const [extractError, setExtractError] = useState<string | null>(null);
   const [inputValidationError, setInputValidationError] = useState<string | null>(null);
 
@@ -126,6 +288,8 @@ export function App() {
   const [isRunning, setIsRunning] = useState(false);
   const [progressText, setProgressText] = useState<string>('');
   const [runnerNotice, setRunnerNotice] = useState<string | null>(null);
+  const [emptyOutputNotice, setEmptyOutputNotice] = useState<string | null>(null);
+  const [quotaStatus, setQuotaStatus] = useState(() => judge0Runner.getQuotaStatus());
 
   const [userResult, setUserResult] = useState<RunResult | null>(null);
   const [refResult, setRefResult] = useState<RunResult | null>(null);
@@ -143,15 +307,36 @@ export function App() {
 
   const [history, setHistory] = useState<BugSession[]>(() => loadHistory());
 
-  const internalSchema = useMemo(
-    () => buildInternalSchema(inputState.inputFormatAndConstraints),
-    [inputState.inputFormatAndConstraints]
-  );
+  const refreshQuota = () => {
+    setQuotaStatus(judge0Runner.getQuotaStatus());
+  };
 
-  const effectiveTimeoutMs = useMemo(
-    () => Math.max(250, Math.round(inputState.timeLimitSec * 1000)),
-    [inputState.timeLimitSec]
-  );
+  const benchmarkPrepared = useMemo(() => {
+    if (inputState.studentStyle === 'codeforces') {
+      return {
+        runnable: true,
+        code: inputState.studentCode,
+        error: undefined as string | undefined,
+      };
+    }
+    if (!inputState.methodSignature) {
+      return {
+        runnable: false,
+        code: '',
+        error: 'Method signature not extracted yet.',
+      };
+    }
+    const built = buildLeetCodeDriver(
+      inputState.studentCode,
+      inputState.studentLang,
+      inputState.methodSignature
+    );
+    return {
+      runnable: built.supported,
+      code: built.wrappedCode,
+      error: built.unsupportedReason,
+    };
+  }, [inputState]);
 
   useEffect(() => {
     const unsub = pyodideRunner.onStatusChange((status, err) => {
@@ -180,6 +365,7 @@ export function App() {
     setCoachError(null);
     setProgressText('');
     setRunnerNotice(null);
+    setEmptyOutputNotice(null);
   };
 
   const handleExtractQuestion = async (stateSnapshot = inputState): Promise<boolean> => {
@@ -197,6 +383,7 @@ export function App() {
         examplesDetected: extracted.examplesDetected,
         questionExtracted: true,
         questionConfirmed: extracted.ambiguities.length === 0,
+        demoTestPlan: null,
       }));
       return true;
     } catch (err) {
@@ -213,66 +400,277 @@ export function App() {
 
   const runBreakPipeline = async (stateToRun: ProblemInputState) => {
     const signal = createRunSignal();
-    const schemaToRun = buildInternalSchema(stateToRun.inputFormatAndConstraints);
-    const timeoutMs = Math.max(250, Math.round(stateToRun.timeLimitSec * 1000));
-
     resetRunOutputs();
-    setCustomTestInput((prev) =>
-      prev.trim() ? prev : generateInputFromSchema(schemaToRun, INTERNAL_GENERATOR_SEED, 'random')
-    );
 
-    if (stateToRun.mode === 'full_question') {
-      setRunnerNotice(
-        'Automatic brute-force generation from a full question will be added in Phase 4. Switch to "I have correct code" or click "Try a buggy example" to run live Python comparisons now.'
-      );
-      return;
-    }
-
-    if (stateToRun.studentLang !== 'python' || stateToRun.correctLang !== 'python') {
-      setRunnerNotice(
-        `Multi-language execution (${getLanguageLabel(stateToRun.studentLang)} / ${getLanguageLabel(stateToRun.correctLang)}) via Judge0 will be enabled in Phase 3. Python solutions run in your browser right now.`
-      );
+    const prepared = resolveExecutablePrograms(stateToRun);
+    if (!prepared.ok) {
+      setRunnerNotice(prepared.error ?? 'Execution is not supported for this configuration yet.');
       return;
     }
 
     setIsRunning(true);
 
-    const suite = generateTestSuite(schemaToRun, INTERNAL_GENERATOR_SEED, 12);
-    const initialTiles: TestTile[] = suite.map((t) => ({
-      id: t.id,
-      label: t.label,
-      kind: t.kind,
-      stdin: t.stdin,
-      status: 'pending',
-    }));
-    setTestTiles(initialTiles);
+    // 1. Obtain validated test plan
+    let plan: TestPlan;
+    if (stateToRun.demoTestPlan) {
+      plan = stateToRun.demoTestPlan;
+    } else {
+      setIsPlanning(true);
+      setProgressText('Planning generator and input validator from your constraints…');
+      try {
+        plan = await requestTestPlan(
+          {
+            inputFormatAndConstraints: stateToRun.inputFormatAndConstraints,
+            outputFormat: stateToRun.outputFormat,
+            timeLimitSec: stateToRun.timeLimitSec,
+            mode: stateToRun.mode,
+            studentStyle: stateToRun.studentStyle,
+            correctStyle: stateToRun.correctStyle,
+            methodSignature: stateToRun.methodSignature,
+            questionText:
+              stateToRun.mode === 'full_question' ? stateToRun.questionText : undefined,
+          },
+          signal
+        );
+      } catch (err) {
+        if (!signal.aborted) {
+          setRunnerNotice(
+            `No valid input generator could be created (${err instanceof Error ? err.message : 'Planner failed'}). Never testing with a guessed format.`
+          );
+          setProgressText('Stopped: no valid generator.');
+        }
+        setIsPlanning(false);
+        setIsRunning(false);
+        return;
+      } finally {
+        setIsPlanning(false);
+      }
+    }
 
-    const runCode = (code: string, input: string, limit: number, sig?: AbortSignal) =>
-      pyodideRunner.run(code, input, limit, sig);
+    if (signal.aborted) {
+      setIsRunning(false);
+      return;
+    }
+
+    if (!plan.supported || plan.ambiguities.length > 0) {
+      const reasons = [
+        plan.unsupportedReason,
+        ...plan.ambiguities.map((a) => `Clarify: ${a}`),
+      ]
+        .filter(Boolean)
+        .join(' ');
+      setRunnerNotice(
+        reasons ||
+          'No valid generator and validator exist for this input format. Clarify the input format and constraints in Step 1.'
+      );
+      setProgressText('Stopped: generator unavailable or ambiguous.');
+      setIsRunning(false);
+      return;
+    }
+
+    setActivePlan(plan);
 
     try {
+      // 2. Compile both programs first
+      setProgressText('Step 1: Checking compilation of both programs…');
+      const studentCompile = await compileProgram(
+        prepared.studentLang,
+        prepared.studentExecCode,
+        stateToRun.timeLimitSec,
+        signal
+      );
+      refreshQuota();
+      if (signal.aborted || studentCompile.cancelled) {
+        setProgressText('Stopped.');
+        return;
+      }
+      if (studentCompile.compileError) {
+        const compEv: FailureEvidence = {
+          compileError: true,
+          errorText: studentCompile.error,
+          stderr: studentCompile.stderr,
+        };
+        const cat = classifyErrorCategory(compEv);
+        setAutopsy({
+          smallestStdin: '(compilation stage — no test input run)',
+          userResult: studentCompile,
+          refResult: {
+            stdout: '',
+            stderr: '',
+            error: null,
+            timedOut: false,
+            durationMs: 0,
+          },
+          category: cat.category,
+          categoryReason: cat.reason,
+        });
+        setProgressText('Compilation failed. Open Understand to inspect the compiler error.');
+        return;
+      }
+
+      const refCompile = await compileProgram(
+        prepared.refLang,
+        prepared.refExecCode,
+        stateToRun.timeLimitSec,
+        signal
+      );
+      refreshQuota();
+      if (signal.aborted || refCompile.cancelled) {
+        setProgressText('Stopped.');
+        return;
+      }
+      if (refCompile.compileError) {
+        setReferenceProblem({
+          message: `Reference problem (compile error): ${refCompile.error || 'Working solution failed to compile.'}`,
+          stdin: '(compilation stage)',
+          refResult: refCompile,
+        });
+        setProgressText('Stopped: working solution failed to compile (reference problem).');
+        return;
+      }
+
+      // 3. Generate & validate tests inside Pyodide
+      setProgressText('Generating and validating test inputs…');
+      const suiteResult = await generateValidatedSuite(
+        pyodideRunner,
+        plan,
+        101,
+        6,
+        signal
+      );
+      if (signal.aborted || suiteResult.cancelled) {
+        setProgressText('Stopped.');
+        return;
+      }
+      if (suiteResult.error || suiteResult.cases.length === 0) {
+        setRunnerNotice(
+          suiteResult.error ||
+            'No generated input passed the validator. Adjust your input format and try again.'
+        );
+        setProgressText('Stopped: no valid test inputs.');
+        return;
+      }
+
+      const suite = suiteResult.cases;
+      setCustomTestInput(suite[0].stdin);
+      const initialTiles: TestTile[] = suite.map((t) => ({
+        id: t.id,
+        label: t.label,
+        kind: t.kind,
+        stdin: t.stdin,
+        status: 'pending',
+      }));
+      setTestTiles(initialTiles);
+
+      const checkerFn: OutputCheckerFn | undefined = plan.checkerCode
+        ? async (stdin, sOut, rOut, sig) =>
+            runCheckerInWorker(pyodideRunner, plan.checkerCode!, stdin, sOut, rOut, sig)
+        : undefined;
+
+      // 4. Execute suite (batch for Judge0 languages, sequential with live UI for Pyodide)
+      const useBatchMode =
+        prepared.studentLang !== 'python' || prepared.refLang !== 'python';
+
+      let studentResults: RunResult[];
+      let refResults: RunResult[];
+
+      if (useBatchMode) {
+        setProgressText(`Running ${suite.length} tests in batch…`);
+        setTestTiles((prev) => prev.map((t) => ({ ...t, status: 'running' })));
+        const stdins = suite.map((s) => s.stdin);
+        studentResults = await runBatchProgram(
+          prepared.studentLang,
+          prepared.studentExecCode,
+          stdins,
+          stateToRun.timeLimitSec,
+          signal
+        );
+        refreshQuota();
+        if (signal.aborted) {
+          setProgressText('Stopped.');
+          return;
+        }
+        refResults = await runBatchProgram(
+          prepared.refLang,
+          prepared.refExecCode,
+          stdins,
+          stateToRun.timeLimitSec,
+          signal
+        );
+        refreshQuota();
+        if (signal.aborted) {
+          setProgressText('Stopped.');
+          return;
+        }
+      } else {
+        studentResults = [];
+        refResults = [];
+      }
+
+      let ordinaryPassedCount = 0;
+
       for (let i = 0; i < suite.length; i++) {
         if (signal.aborted) break;
         const tc = suite[i];
-        setProgressText(`Testing ${i + 1} of ${suite.length} (${tc.label})`);
-        setTestTiles((prev) =>
-          prev.map((t, idx) => (idx === i ? { ...t, status: 'running' } : t))
-        );
 
-        const cmp = await evaluateCaseWithReference(
-          runCode,
-          stateToRun.studentCode,
-          stateToRun.correctCode,
-          tc.stdin,
-          timeoutMs,
-          signal
-        );
+        let cmp;
+        if (useBatchMode) {
+          const uRes = studentResults[i];
+          const rRes = refResults[i];
+          cmp = classifyComparisonResult(uRes, rRes);
+          if (
+            checkerFn &&
+            (cmp.kind === 'student_fail' || cmp.kind === 'pass') &&
+            !uRes.error &&
+            !uRes.timedOut &&
+            uRes.stdout.trim() !== '' &&
+            rRes.stdout.trim() !== ''
+          ) {
+            const checked = await checkerFn(tc.stdin, uRes.stdout, rRes.stdout, signal);
+            if (!checked.error) {
+              cmp = checked.ok
+                ? { kind: 'pass', uRes, rRes, message: null }
+                : {
+                    kind: 'student_fail',
+                    uRes,
+                    rRes,
+                    message: checked.reason || 'Output failed custom multi-answer check.',
+                  };
+            }
+          }
+        } else {
+          setProgressText(`Testing ${i + 1} of ${suite.length} (${tc.label})`);
+          setTestTiles((prev) =>
+            prev.map((t, idx) => (idx === i ? { ...t, status: 'running' } : t))
+          );
+          cmp = await evaluateCaseWithReference(
+            (c, input, limitMs, sig) => pyodideRunner.run(c, input, limitMs, sig),
+            prepared.studentExecCode,
+            prepared.refExecCode,
+            tc.stdin,
+            Math.max(250, Math.round(stateToRun.timeLimitSec * 1000)),
+            signal,
+            checkerFn
+          );
+          studentResults[i] = cmp.uRes;
+          refResults[i] = cmp.rRes;
+        }
 
         if (signal.aborted || cmp.kind === 'cancelled') {
           setProgressText('Stopped.');
           setTestTiles((prev) =>
             prev.map((t, idx) => (idx === i ? { ...t, status: 'pending' } : t))
           );
+          break;
+        }
+
+        if (cmp.kind === 'empty_output') {
+          setTestTiles((prev) =>
+            prev.map((t, idx) => (idx === i ? { ...t, status: 'empty_output' } : t))
+          );
+          setEmptyOutputNotice(cmp.message ?? EMPTY_OUTPUT_MESSAGE);
+          setCustomTestInput(tc.stdin);
+          setProgressText('Nothing was printed by either solution.');
           break;
         }
 
@@ -290,82 +688,220 @@ export function App() {
           break;
         }
 
-        const fails = cmp.kind === 'student_fail';
+        if (cmp.kind === 'pass') {
+          if (tc.kind === 'random') ordinaryPassedCount++;
+          setTestTiles((prev) =>
+            prev.map((t, idx) => (idx === i ? { ...t, status: 'pass' } : t))
+          );
+          if (i === suite.length - 1) {
+            setProgressText(`Passed all ${suite.length} validated tests.`);
+          }
+          continue;
+        }
+
+        // cmp.kind === 'student_fail'
         setTestTiles((prev) =>
-          prev.map((t, idx) =>
-            idx === i ? { ...t, status: fails ? 'fail' : 'pass' } : t
-          )
+          prev.map((t, idx) => (idx === i ? { ...t, status: 'fail' } : t))
         );
 
-        if (fails) {
-          setIsShrinking(true);
-          setProgressText(`Found failing case (${tc.label}) — shrinking to smallest input…`);
-          let latestU = cmp.uRes;
-          let latestR = cmp.rRes;
+        let failedOnOrdinaryInput = tc.kind === 'random';
+        const isCrashOrTimeout =
+          Boolean(cmp.uRes.error) || cmp.uRes.timedOut || Boolean(cmp.uRes.memoryLimitExceeded);
 
-          const { smallestStdin } = await shrinkFailingInput(
-            tc.stdin,
-            schemaToRun,
-            async (candidateStdin) => {
-              if (signal.aborted) return false;
-              const res = await evaluateCaseWithReference(
-                runCode,
-                stateToRun.studentCode,
-                stateToRun.correctCode,
+        if (!isCrashOrTimeout && tc.kind === 'edge' && ordinaryPassedCount === 0) {
+          for (let j = 0; j < suite.length; j++) {
+            if (suite[j].kind !== 'random') continue;
+            if (useBatchMode && studentResults[j] && refResults[j]) {
+              const ordCmp = classifyComparisonResult(studentResults[j], refResults[j]);
+              if (ordCmp.kind === 'pass') ordinaryPassedCount++;
+              else if (ordCmp.kind === 'student_fail') {
+                failedOnOrdinaryInput = true;
+                break;
+              }
+            } else if (!useBatchMode) {
+              const ordCmp = await evaluateCaseWithReference(
+                (c, input, limitMs, sig) => pyodideRunner.run(c, input, limitMs, sig),
+                prepared.studentExecCode,
+                prepared.refExecCode,
+                suite[j].stdin,
+                Math.max(250, Math.round(stateToRun.timeLimitSec * 1000)),
+                signal,
+                checkerFn
+              );
+              if (ordCmp.kind === 'pass') ordinaryPassedCount++;
+              else if (ordCmp.kind === 'student_fail') {
+                failedOnOrdinaryInput = true;
+                break;
+              }
+              if (ordinaryPassedCount >= 2) break;
+            }
+          }
+        }
+
+        const initialEvidence: FailureEvidence = {
+          compileError: cmp.uRes.compileError,
+          timedOut: cmp.uRes.timedOut,
+          memoryLimitExceeded: cmp.uRes.memoryLimitExceeded,
+          measuredPeakKb: cmp.uRes.memoryKb ?? undefined,
+          errorText: cmp.uRes.error,
+          stderr: cmp.uRes.stderr,
+          failedOnOrdinaryInput,
+          failedOnlyOnBoundary: tc.kind === 'edge' && !failedOnOrdinaryInput,
+          ordinaryInputsPassedCount: ordinaryPassedCount,
+        };
+        const targetSig = getShrinkFailureSignature(initialEvidence);
+
+        setIsShrinking(true);
+        setProgressText(`Found failing case (${tc.label}) — shrinking with validator…`);
+        let latestU = cmp.uRes;
+        let latestR = cmp.rRes;
+
+        const shrinkMaxRuns = useBatchMode ? 12 : 40;
+        let shrinkSmallest = tc.stdin;
+        try {
+          const shrinkRes = await shrinkFailingInput(tc.stdin, {
+            validate: async (candidateStdin) => {
+              const val = await runValidatorInWorker(
+                pyodideRunner,
+                plan.validatorCode,
                 candidateStdin,
-                timeoutMs,
                 signal
               );
-              if (signal.aborted || res.kind === 'cancelled') return false;
-              if (res.kind === 'reference_problem') return false;
-              if (res.kind === 'student_fail') {
-                latestU = res.uRes;
-                latestR = res.rRes;
+              return !val.error && !val.cancelled && val.valid;
+            },
+            isSameFailure: async (candidateStdin) => {
+              if (signal.aborted) return false;
+              const uCandidate = await runSingleProgram(
+                prepared.studentLang,
+                prepared.studentExecCode,
+                candidateStdin,
+                stateToRun.timeLimitSec,
+                signal
+              );
+              refreshQuota();
+              if (signal.aborted || uCandidate.cancelled) return false;
+              const rCandidate = await runSingleProgram(
+                prepared.refLang,
+                prepared.refExecCode,
+                candidateStdin,
+                stateToRun.timeLimitSec,
+                signal
+              );
+              refreshQuota();
+              if (signal.aborted || rCandidate.cancelled) return false;
+
+              let candCmp = classifyComparisonResult(uCandidate, rCandidate);
+              if (
+                checkerFn &&
+                (candCmp.kind === 'student_fail' || candCmp.kind === 'pass') &&
+                !uCandidate.error &&
+                !uCandidate.timedOut &&
+                uCandidate.stdout.trim() !== '' &&
+                rCandidate.stdout.trim() !== ''
+              ) {
+                const checked = await checkerFn(
+                  candidateStdin,
+                  uCandidate.stdout,
+                  rCandidate.stdout,
+                  signal
+                );
+                if (!checked.error) {
+                  candCmp = checked.ok
+                    ? { kind: 'pass', uRes: uCandidate, rRes: rCandidate, message: null }
+                    : {
+                        kind: 'student_fail',
+                        uRes: uCandidate,
+                        rRes: rCandidate,
+                        message: checked.reason || 'Mismatch',
+                      };
+                }
+              }
+
+              if (candCmp.kind !== 'student_fail') return false;
+              const candSig = getShrinkFailureSignature({
+                compileError: uCandidate.compileError,
+                timedOut: uCandidate.timedOut,
+                memoryLimitExceeded: uCandidate.memoryLimitExceeded,
+                measuredPeakKb: uCandidate.memoryKb ?? undefined,
+                errorText: uCandidate.error,
+                stderr: uCandidate.stderr,
+                failedOnOrdinaryInput: true,
+              });
+              if (candSig === targetSig) {
+                latestU = uCandidate;
+                latestR = rCandidate;
                 return true;
               }
               return false;
             },
-            (s) => {
+            onStep: (s) => {
               if (!signal.aborted) {
                 setShrinkSteps((prev) => [...prev, s]);
               }
             },
-            signal
-          );
-
-          setIsShrinking(false);
-          if (signal.aborted) {
-            setProgressText('Stopped.');
-            break;
+            signal,
+            maxRuns: shrinkMaxRuns,
+          });
+          shrinkSmallest = shrinkRes.smallestStdin;
+        } catch (err) {
+          if (err instanceof Judge0QuotaError) {
+            setRunnerNotice(
+              `${err.message} Showing the smallest failing case found before the limit was reached.`
+            );
+          } else {
+            throw err;
           }
+        }
 
-          const inferredCategory = tc.kind === 'edge' ? 'boundary' : 'off by one';
-          setAutopsy({
-            smallestStdin,
-            userResult: latestU,
-            refResult: latestR,
-            inferredCategory,
-          });
-          setCustomTestInput(smallestStdin);
-          setProgressText('Found smallest failing input. Open Understand to inspect the report and hints.');
-
-          const updatedHistory = saveSession({
-            id: `sess-${Date.now()}`,
-            timestamp: Date.now(),
-            problemTitle: stateToRun.title || 'Custom Problem',
-            smallestStdin,
-            seed: INTERNAL_GENERATOR_SEED,
-            bugTag: inferredCategory,
-            userCode: stateToRun.studentCode,
-            refCode: stateToRun.correctCode,
-          });
-          setHistory(updatedHistory);
+        setIsShrinking(false);
+        if (signal.aborted) {
+          setProgressText('Stopped.');
           break;
         }
 
-        if (i === suite.length - 1) {
-          setProgressText(`Passed all ${suite.length} generated tests.`);
-        }
+        const finalEvidence: FailureEvidence = {
+          compileError: latestU.compileError,
+          timedOut: latestU.timedOut,
+          memoryLimitExceeded: latestU.memoryLimitExceeded,
+          measuredPeakKb: latestU.memoryKb ?? undefined,
+          errorText: latestU.error,
+          stderr: latestU.stderr,
+          failedOnOrdinaryInput,
+          failedOnlyOnBoundary: tc.kind === 'edge' && !failedOnOrdinaryInput,
+          ordinaryInputsPassedCount: ordinaryPassedCount,
+        };
+        const finalClassified = classifyErrorCategory(finalEvidence);
+
+        setAutopsy({
+          smallestStdin: shrinkSmallest,
+          userResult: latestU,
+          refResult: latestR,
+          category: finalClassified.category,
+          categoryReason: finalClassified.reason,
+        });
+        setCustomTestInput(shrinkSmallest);
+        setProgressText('Found smallest valid failing input. Open Understand for report and hints.');
+
+        const updatedHistory = saveSession({
+          id: `sess-${Date.now()}`,
+          timestamp: Date.now(),
+          problemTitle: stateToRun.title || 'Custom Problem',
+          smallestStdin: shrinkSmallest,
+          bugTag: finalClassified.category,
+          userCode: stateToRun.studentCode,
+          refCode: stateToRun.correctCode,
+        });
+        setHistory(updatedHistory);
+        break;
+      }
+    } catch (err) {
+      refreshQuota();
+      if (err instanceof Judge0QuotaError) {
+        setRunnerNotice(err.message);
+        setProgressText('Execution quota used up.');
+      } else if (!signal.aborted) {
+        setRunnerNotice(err instanceof Error ? err.message : 'Execution failed.');
+        setProgressText('Stopped due to execution error.');
       }
     } finally {
       if (runAbortRef.current?.signal === signal) {
@@ -384,13 +920,42 @@ export function App() {
       return;
     }
 
+    const anyLeetCode =
+      inputState.studentStyle === 'leetcode' ||
+      (inputState.mode === 'correct_code' && inputState.correctStyle === 'leetcode');
+
+    if (anyLeetCode) {
+      if (!inputState.methodSignature) {
+        setInputValidationError(
+          'Could not detect a LeetCode method signature. Add a class Solution method or switch to Codeforces style.'
+        );
+        return;
+      }
+      if (inputState.methodSignature.unsupportedTypes.length > 0) {
+        setInputValidationError(
+          `Cannot run unsupported LeetCode type(s): ${inputState.methodSignature.unsupportedTypes.join(', ')}.`
+        );
+        return;
+      }
+      if (!inputState.signatureConfirmed) {
+        setInputValidationError(
+          'Confirm the extracted LeetCode method signature (parameters, return type, and in-place/any-order options) before running tests.'
+        );
+        return;
+      }
+    }
+
     if (inputState.mode === 'correct_code') {
       if (!inputState.correctCode.trim()) {
-        setInputValidationError('Paste a working solution to compare outputs against, or switch to "I have the full question".');
+        setInputValidationError(
+          'Paste a working solution to compare outputs against, or switch to "I have the full question".'
+        );
         return;
       }
       if (!inputState.inputFormatAndConstraints.trim()) {
-        setInputValidationError('Describe the input format and constraints so we know what valid inputs look like.');
+        setInputValidationError(
+          'Describe the input format and constraints so we can build a valid generator and validator.'
+        );
         return;
       }
       if (!inputState.outputFormat.trim()) {
@@ -429,21 +994,15 @@ export function App() {
     setExtractError(null);
     setInputValidationError(null);
     setInputState(BUGGY_EXAMPLE_STATE);
+    setActivePlan(BUGGY_EXAMPLE_STATE.demoTestPlan);
     setStep('break_it');
     void runBreakPipeline(BUGGY_EXAMPLE_STATE);
   };
 
   const handleRunSingleInput = async () => {
-    if (inputState.mode === 'full_question') {
-      setRunnerNotice(
-        'Full-question brute-force comparison will be enabled in Phase 4. Switch to "I have correct code" to test single inputs right now.'
-      );
-      return;
-    }
-    if (inputState.studentLang !== 'python' || inputState.correctLang !== 'python') {
-      setRunnerNotice(
-        `Server execution for ${getLanguageLabel(inputState.studentLang)} / ${getLanguageLabel(inputState.correctLang)} will be enabled in Phase 3.`
-      );
+    const prepared = resolveExecutablePrograms(inputState);
+    if (!prepared.ok) {
+      setRunnerNotice(prepared.error ?? 'Execution is not supported for this configuration yet.');
       return;
     }
 
@@ -453,32 +1012,46 @@ export function App() {
     setRefResult(null);
     setReferenceProblem(null);
     setRunnerNotice(null);
+    setEmptyOutputNotice(null);
     try {
-      const uRes = await pyodideRunner.run(
-        inputState.studentCode,
+      const uRes = await runSingleProgram(
+        prepared.studentLang,
+        prepared.studentExecCode,
         customTestInput,
-        effectiveTimeoutMs,
+        inputState.timeLimitSec,
         signal
       );
+      refreshQuota();
       if (signal.aborted || uRes.cancelled) return;
       setUserResult(uRes);
 
-      const rRes = await pyodideRunner.run(
-        inputState.correctCode,
+      const rRes = await runSingleProgram(
+        prepared.refLang,
+        prepared.refExecCode,
         customTestInput,
-        effectiveTimeoutMs,
+        inputState.timeLimitSec,
         signal
       );
+      refreshQuota();
       if (signal.aborted || rRes.cancelled) return;
       setRefResult(rRes);
 
-      if (rRes.error || rRes.timedOut) {
-        const cmp = classifyComparisonResult(uRes, rRes);
+      const cmp = classifyComparisonResult(uRes, rRes);
+      if (cmp.kind === 'reference_problem') {
         setReferenceProblem({
           message: cmp.message ?? 'Working solution failed.',
           stdin: customTestInput,
           refResult: rRes,
         });
+      } else if (cmp.kind === 'empty_output') {
+        setEmptyOutputNotice(cmp.message ?? EMPTY_OUTPUT_MESSAGE);
+      }
+    } catch (err) {
+      refreshQuota();
+      if (err instanceof Judge0QuotaError) {
+        setRunnerNotice(err.message);
+      } else if (!signal.aborted) {
+        setRunnerNotice(err instanceof Error ? err.message : 'Single run failed.');
       }
     } finally {
       if (runAbortRef.current?.signal === signal) {
@@ -493,6 +1066,7 @@ export function App() {
     runAbortRef.current = null;
     pyodideRunner.terminate();
     setIsRunning(false);
+    setIsPlanning(false);
     setIsShrinking(false);
     setProgressText('Stopped.');
   };
@@ -584,6 +1158,8 @@ export function App() {
             onClick={() => {
               handleStop();
               resetRunOutputs();
+              judge0Runner.resetSession();
+              refreshQuota();
               setStep('add_code');
             }}
           >
@@ -609,6 +1185,7 @@ export function App() {
               setInputState(next);
             }}
             isExtracting={isExtracting}
+            isPlanning={isPlanning}
             extractError={extractError}
             validationError={inputValidationError}
             onExtractQuestion={() => handleExtractQuestion(inputState)}
@@ -635,6 +1212,10 @@ export function App() {
                 {progressText && <span className="progress-badge">{progressText}</span>}
               </div>
 
+              <span className="detect-pill">
+                Server runs: {quotaStatus.used}/{quotaStatus.limit}
+              </span>
+
               {isRunning ? (
                 <button type="button" className="btn btn-coral" onClick={handleStop}>
                   <Square size={16} />
@@ -652,10 +1233,39 @@ export function App() {
               )}
             </div>
 
+            {quotaStatus.exhausted && (
+              <div className="banner-error" role="alert">
+                <AlertTriangle size={16} />
+                <div>
+                  <strong>Execution quota used up:</strong> No more server test runs remain in this session ({quotaStatus.used}/{quotaStatus.limit}).
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => {
+                    judge0Runner.resetSession();
+                    refreshQuota();
+                    setRunnerNotice(null);
+                  }}
+                >
+                  Reset run budget
+                </button>
+              </div>
+            )}
+
             {runnerNotice && (
               <div className="banner-warning" role="status">
                 <AlertTriangle size={16} />
                 <span>{runnerNotice}</span>
+              </div>
+            )}
+
+            {emptyOutputNotice && (
+              <div className="banner-error" role="alert">
+                <AlertTriangle size={16} />
+                <div>
+                  <strong>Nothing was printed:</strong> {emptyOutputNotice}
+                </div>
               </div>
             )}
 
@@ -709,7 +1319,9 @@ export function App() {
                       <span className="tile-status">
                         {tile.status === 'running' && <Loader2 size={13} className="spin" />}
                         {tile.status === 'pass' && <CheckCircle2 size={13} />}
-                        {tile.status === 'fail' && <XCircle size={13} />}
+                        {(tile.status === 'fail' || tile.status === 'empty_output') && (
+                          <XCircle size={13} />
+                        )}
                       </span>
                     </motion.div>
                   ))}
@@ -803,6 +1415,10 @@ export function App() {
                         <>
                           <CheckCircle2 size={15} /> Outputs Match
                         </>
+                      ) : singleComparison.kind === 'empty_output' ? (
+                        <>
+                          <AlertTriangle size={15} /> Nothing was printed
+                        </>
                       ) : singleComparison.kind === 'reference_problem' ? (
                         <>
                           <AlertTriangle size={15} /> Reference problem
@@ -850,8 +1466,14 @@ export function App() {
             {autopsy ? (
               <section className="autopsy-section">
                 <div className="results-header">
-                  <h2>Smallest Failing Case</h2>
+                  <h2>
+                    Smallest Failing Case — {ERROR_CATEGORY_LABELS[autopsy.category]}
+                  </h2>
+                  <span className="verdict-pill verdict-fail">
+                    {ERROR_CATEGORY_LABELS[autopsy.category]}
+                  </span>
                 </div>
+                <p className="field-help">{autopsy.categoryReason}</p>
                 <div className="autopsy-input-box">
                   <div className="card-header">Smallest Failing Program Input</div>
                   <pre className="stdout-pre" style={{ padding: 12 }}>
@@ -962,32 +1584,44 @@ export function App() {
               <div className="setup-card">
                 <div className="card-body">
                   <p className="muted" style={{ margin: 0 }}>
-                    {testTiles.length > 0
-                      ? 'No failing test case was found in this run.'
-                      : 'Run tests in Step 2 ("Break it") to see the failing case, hints, and runtime breakdown here.'}
+                    {emptyOutputNotice
+                      ? emptyOutputNotice
+                      : testTiles.length > 0
+                        ? 'No failing test case was found in this run.'
+                        : 'Run tests in Step 2 ("Break it") to see the failing case, hints, and runtime breakdown here.'}
                   </p>
                 </div>
               </div>
             )}
 
             <SpeedLabPanel
-              userCode={inputState.studentCode}
-              schema={internalSchema}
+              executableCode={benchmarkPrepared.code}
+              language={inputState.studentLang}
+              isDriverReady={benchmarkPrepared.runnable}
+              driverError={benchmarkPrepared.error}
+              testPlan={activePlan}
               timeLimitSec={inputState.timeLimitSec}
-              seed={INTERNAL_GENERATOR_SEED}
+              onQuotaUpdate={refreshQuota}
             />
 
             <PatternsPanel
               history={history}
               onReopenSession={(s) => {
+                const studentStyle = detectCodeStyle(s.userCode, 'python');
+                const correctStyle = detectCodeStyle(s.refCode, 'python');
                 setInputState((prev) => ({
                   ...prev,
                   title: s.problemTitle,
                   studentCode: s.userCode,
                   studentLang: 'python',
+                  studentStyle,
+                  studentStyleManual: false,
                   mode: 'correct_code',
                   correctCode: s.refCode,
                   correctLang: 'python',
+                  correctStyle,
+                  correctStyleManual: false,
+                  demoTestPlan: null,
                 }));
                 setCustomTestInput(s.smallestStdin);
                 setStep('add_code');
@@ -1024,7 +1658,7 @@ function ResultCard({ title, result }: { title: string; result: RunResult | null
         {result.error ? (
           <pre className="error-pre">{result.error}</pre>
         ) : (
-          <pre className="stdout-pre">{result.stdout || '(empty output)'}</pre>
+          <pre className="stdout-pre">{result.stdout || '(nothing printed)'}</pre>
         )}
         {result.stderr && <pre className="stderr-pre">{result.stderr}</pre>}
       </div>

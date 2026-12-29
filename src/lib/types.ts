@@ -1,8 +1,43 @@
+import type { CodeStyle, MethodSignature } from './codeStyle.ts';
+
 export type SupportedLanguage = 'python' | 'cpp' | 'java' | 'javascript';
 
 export type ReferenceMode = 'correct_code' | 'full_question';
 
 export type WorkflowStep = 'add_code' | 'break_it' | 'understand';
+
+export type TestProfile =
+  | 'min'
+  | 'max'
+  | 'all_equal'
+  | 'sorted'
+  | 'reversed'
+  | 'zero'
+  | 'negatives'
+  | 'duplicates'
+  | 'extremes'
+  | 'random';
+
+export interface SizeParamSpec {
+  name: string;
+  min: number;
+  max: number;
+  defaultSmall: number;
+  defaultStress: number;
+}
+
+export interface TestPlan {
+  constraintSummary: string;
+  sizeParam: SizeParamSpec | null;
+  allowedProfiles: TestProfile[];
+  generatorCode: string;
+  validatorCode: string;
+  checkerCode: string | null;
+  bruteForceCode: string | null;
+  supported: boolean;
+  unsupportedReason: string;
+  ambiguities: string[];
+}
 
 export interface LanguageOption {
   id: SupportedLanguage;
@@ -21,9 +56,13 @@ export interface ProblemInputState {
   title: string;
   studentCode: string;
   studentLang: SupportedLanguage;
+  studentStyle: CodeStyle;
+  studentStyleManual: boolean;
   mode: ReferenceMode;
   correctCode: string;
   correctLang: SupportedLanguage;
+  correctStyle: CodeStyle;
+  correctStyleManual: boolean;
   questionText: string;
   inputFormatAndConstraints: string;
   outputFormat: string;
@@ -32,6 +71,10 @@ export interface ProblemInputState {
   questionConfirmed: boolean;
   ambiguities: string[];
   examplesDetected: boolean;
+  methodSignature: MethodSignature | null;
+  signatureConfirmed: boolean;
+  /** Pre-authored plan ONLY for the built-in buggy demo; cleared on any user edit. */
+  demoTestPlan: TestPlan | null;
 }
 
 export function getMonacoLanguage(lang: SupportedLanguage): string {
@@ -44,12 +87,30 @@ export function getLanguageLabel(lang: SupportedLanguage): string {
 
 export function getStarterCode(
   lang: SupportedLanguage,
-  role: 'student' | 'correct'
+  role: 'student' | 'correct',
+  style: CodeStyle = 'codeforces'
 ): string {
   const comment =
     role === 'student'
-      ? 'Write or paste your solution (reads from program input)'
-      : 'Write or paste a working solution to compare against';
+      ? style === 'leetcode'
+        ? 'Write or paste your LeetCode Solution class or function'
+        : 'Write or paste your solution (reads from program input)'
+      : style === 'leetcode'
+        ? 'Write or paste a working LeetCode Solution class or function'
+        : 'Write or paste a working solution to compare against';
+
+  if (style === 'leetcode') {
+    switch (lang) {
+      case 'python':
+        return `# ${comment}\nfrom typing import List\n\nclass Solution:\n    def solve(self, nums: List[int]) -> int:\n        return 0\n`;
+      case 'cpp':
+        return `// ${comment}\nclass Solution {\npublic:\n    int solve(vector<int>& nums) {\n        return 0;\n    }\n};\n`;
+      case 'java':
+        return `// ${comment}\nclass Solution {\n    public int solve(int[] nums) {\n        return 0;\n    }\n}\n`;
+      case 'javascript':
+        return `// ${comment}\n/**\n * @param {number[]} nums\n * @return {number}\n */\nvar solve = function(nums) {\n    return 0;\n};\n`;
+    }
+  }
 
   switch (lang) {
     case 'python':
@@ -62,6 +123,85 @@ export function getStarterCode(
       return `// ${comment}\nconst fs = require('fs');\nconst tokens = fs.readFileSync(0, 'utf8').trim().split(/\\s+/);\n`;
   }
 }
+
+export const DEMO_MAX_PAIR_SUM_PLAN: TestPlan = {
+  constraintSummary: 'n in [1, 200000]; array a of length n with a[i] in [-10000, 10000].',
+  sizeParam: {
+    name: 'n',
+    min: 1,
+    max: 200000,
+    defaultSmall: 10,
+    defaultStress: 5000,
+  },
+  allowedProfiles: [
+    'min',
+    'max',
+    'all_equal',
+    'sorted',
+    'reversed',
+    'zero',
+    'negatives',
+    'duplicates',
+    'extremes',
+    'random',
+  ],
+  generatorCode: `import random
+
+def generate(seed: int, size: int, profile: str) -> str:
+    rng = random.Random(seed)
+    lo, hi = -10000, 10000
+    n = max(1, min(200000, int(size)))
+    if profile == "min":
+        n = 1
+    elif profile == "max":
+        n = max(2, min(200, n))
+    if profile == "all_equal":
+        v = rng.randint(lo, hi)
+        arr = [v] * n
+    elif profile == "zero":
+        arr = [0] * n
+    elif profile == "negatives":
+        arr = [rng.randint(lo, -1) for _ in range(n)]
+    elif profile == "extremes":
+        arr = [lo if rng.random() < 0.5 else hi for _ in range(n)]
+    elif profile == "duplicates" and n >= 2:
+        pool = [rng.randint(lo, hi), rng.randint(lo, hi)]
+        arr = [rng.choice(pool) for _ in range(n)]
+    else:
+        arr = [rng.randint(lo, hi) for _ in range(n)]
+    if profile == "sorted":
+        arr.sort()
+    elif profile == "reversed":
+        arr.sort(reverse=True)
+    return f"{n}\\n" + " ".join(map(str, arr))
+`,
+  validatorCode: `def validate(input_text: str):
+    tokens = input_text.strip().split()
+    if not tokens:
+        return (False, "Empty input")
+    try:
+        n = int(tokens[0])
+    except Exception:
+        return (False, "First token n is not an integer")
+    if n < 1 or n > 200000:
+        return (False, f"n={n} outside [1, 200000]")
+    if len(tokens) != 1 + n:
+        return (False, f"Expected {n} elements after n, got {len(tokens) - 1}")
+    for i, tok in enumerate(tokens[1:]):
+        try:
+            val = int(tok)
+        except Exception:
+            return (False, f"Element {i} is not an integer")
+        if val < -10000 or val > 10000:
+            return (False, f"Element {i}={val} outside [-10000, 10000]")
+    return (True, "ok")
+`,
+  checkerCode: null,
+  bruteForceCode: null,
+  supported: true,
+  unsupportedReason: '',
+  ambiguities: [],
+};
 
 export const BUGGY_EXAMPLE_STATE: ProblemInputState = {
   title: 'Maximum Pair Sum',
@@ -82,8 +222,10 @@ if __name__ == "__main__":
     solve()
 `,
   studentLang: 'python',
+  studentStyle: 'codeforces',
+  studentStyleManual: false,
   mode: 'correct_code',
-  correctCode: `# Working solution (slower, handles n = 1)
+  correctCode: `# Working solution (handles n = 1)
 import sys
 
 def solve():
@@ -107,6 +249,8 @@ if __name__ == "__main__":
     solve()
 `,
   correctLang: 'python',
+  correctStyle: 'codeforces',
+  correctStyleManual: false,
   questionText:
     'Given an array of n integers, find the maximum possible sum of two elements at distinct indices (or the single element if n = 1).\n\nInput:\nLine 1: n (1 <= n <= 2*10^5)\nLine 2: n integers a[i] (-10^4 <= a[i] <= 10^4)\n\nOutput:\nPrint a single integer: the maximum sum.',
   inputFormatAndConstraints:
@@ -118,4 +262,7 @@ if __name__ == "__main__":
   questionConfirmed: true,
   ambiguities: [],
   examplesDetected: false,
+  methodSignature: null,
+  signatureConfirmed: false,
+  demoTestPlan: DEMO_MAX_PAIR_SUM_PLAN,
 };

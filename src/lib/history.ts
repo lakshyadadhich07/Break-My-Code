@@ -1,30 +1,50 @@
-export type BugTag =
-  | 'boundary'
-  | 'overflow or large values'
-  | 'off by one'
-  | 'initialisation'
-  | 'wrong greedy choice'
-  | 'too slow';
+import { ERROR_CATEGORY_LABELS, type ErrorCategory } from './errorClassifier';
+
+export type BugTag = ErrorCategory;
 
 export interface BugSession {
   id: string;
   timestamp: number;
   problemTitle: string;
   smallestStdin: string;
-  seed: number;
-  bugTag: BugTag;
+  bugTag: ErrorCategory;
   userCode: string;
   refCode: string;
 }
 
 const STORAGE_KEY = 'bmc_bug_history_v1';
 
+const VALID_CATEGORIES = new Set<ErrorCategory>(
+  Object.keys(ERROR_CATEGORY_LABELS) as ErrorCategory[]
+);
+
+function normalizeCategory(raw: unknown): ErrorCategory {
+  if (typeof raw === 'string' && VALID_CATEGORIES.has(raw as ErrorCategory)) {
+    return raw as ErrorCategory;
+  }
+  return 'uncertain';
+}
+
 export function loadHistory(): BugSession[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((item) => {
+      const obj = item as Record<string, unknown>;
+      return {
+        id: typeof obj.id === 'string' ? obj.id : `sess-${Date.now()}`,
+        timestamp: typeof obj.timestamp === 'number' ? obj.timestamp : Date.now(),
+        problemTitle:
+          typeof obj.problemTitle === 'string' ? obj.problemTitle : 'Saved Problem',
+        smallestStdin:
+          typeof obj.smallestStdin === 'string' ? obj.smallestStdin : '',
+        bugTag: normalizeCategory(obj.bugTag),
+        userCode: typeof obj.userCode === 'string' ? obj.userCode : '',
+        refCode: typeof obj.refCode === 'string' ? obj.refCode : '',
+      };
+    });
   } catch {
     return [];
   }
@@ -49,17 +69,21 @@ export function clearHistory(): void {
   }
 }
 
-const PRACTICE_SUGGESTIONS: Record<BugTag, string> = {
-  boundary: 'Test n = 0, n = 1, and empty/single-element inputs before submitting.',
-  'overflow or large values': 'Check extreme min/max constraints and negative values.',
-  'off by one': 'Trace loop bounds (0-indexed vs 1-indexed) on a 2-element array.',
-  initialisation: 'Verify initial accumulator values (e.g. None vs 0 vs -inf).',
-  'wrong greedy choice': 'Test your greedy rule against a brute-force solution on small arrays.',
-  'too slow': 'Check nested loops against n <= 10^5 in Speed Lab.',
+const PRACTICE_SUGGESTIONS: Record<ErrorCategory, string> = {
+  compile_error: 'Check syntax, imports, and method signatures carefully before running.',
+  time_limit: 'Analyze loop nesting against maximum input bounds and avoid quadratic scans.',
+  memory_limit: 'Reduce extra array/matrix allocations and avoid storing unnecessary copies.',
+  out_of_bounds: 'Check array indexing on empty, single-element, and last-element cases.',
+  overflow: 'Check integer ranges (e.g. 32-bit int vs 64-bit long long) before multiplying or summing.',
+  edge_case: 'Verify min-size, all-equal, zero, negative, and extreme-value inputs.',
+  logic_error: 'Trace your core algorithm on small ordinary inputs and check off-by-one/invariant logic.',
+  runtime_error: 'Check null/None pointers, division by zero, recursion depth, and malformed reads.',
+  uncertain: 'Verify output printing, constraints, and run additional test inputs to isolate the cause.',
 };
 
 export interface MistakePattern {
-  tag: BugTag;
+  tag: ErrorCategory;
+  label: string;
   count: number;
   sessions: BugSession[];
   suggestion: string;
@@ -67,7 +91,7 @@ export interface MistakePattern {
 
 export function getRecurringPatterns(history: BugSession[]): MistakePattern[] {
   if (history.length < 3) return [];
-  const grouped = new Map<BugTag, BugSession[]>();
+  const grouped = new Map<ErrorCategory, BugSession[]>();
   for (const s of history) {
     const list = grouped.get(s.bugTag) || [];
     list.push(s);
@@ -76,6 +100,7 @@ export function getRecurringPatterns(history: BugSession[]): MistakePattern[] {
   return Array.from(grouped.entries())
     .map(([tag, sessions]) => ({
       tag,
+      label: ERROR_CATEGORY_LABELS[tag],
       count: sessions.length,
       sessions,
       suggestion: PRACTICE_SUGGESTIONS[tag],

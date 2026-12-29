@@ -6,6 +6,9 @@ export interface RunResult {
   error: string | null;
   timedOut: boolean;
   cancelled?: boolean;
+  compileError?: boolean;
+  memoryLimitExceeded?: boolean;
+  memoryKb?: number | null;
   durationMs: number;
 }
 

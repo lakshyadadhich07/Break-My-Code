@@ -1,0 +1,405 @@
+import type { CodeStyle, MethodSignature } from './codeStyle';
+import type { PyodideRunner } from './pyodideRunner';
+import type { ReferenceMode, SizeParamSpec, TestPlan, TestProfile } from './types';
+
+export interface GeneratedTestCase {
+  id: string;
+  label: string;
+  kind: 'edge' | 'random';
+  profile: TestProfile;
+  seed: number;
+  stdin: string;
+}
+
+export interface PlanTestsRequest {
+  inputFormatAndConstraints: string;
+  outputFormat: string;
+  timeLimitSec: number;
+  mode: ReferenceMode;
+  studentStyle: CodeStyle;
+  correctStyle: CodeStyle;
+  methodSignature: MethodSignature | null;
+  questionText?: string;
+}
+
+const VALID_PROFILES = new Set<TestProfile>([
+  'min',
+  'max',
+  'all_equal',
+  'sorted',
+  'reversed',
+  'zero',
+  'negatives',
+  'duplicates',
+  'extremes',
+  'random',
+]);
+
+const PROFILE_LABELS: Record<TestProfile, string> = {
+  min: 'Min size',
+  max: 'Max small size',
+  all_equal: 'All equal',
+  sorted: 'Sorted',
+  reversed: 'Reversed',
+  zero: 'Zeros',
+  negatives: 'Negatives',
+  duplicates: 'Duplicates',
+  extremes: 'Extremes',
+  random: 'Random',
+};
+
+export function validateTestPlan(raw: unknown): TestPlan {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Test planner returned an invalid JSON payload.');
+  }
+  const obj = raw as Record<string, unknown>;
+
+  const constraintSummary =
+    typeof obj.constraintSummary === 'string' ? obj.constraintSummary.trim() : '';
+  const generatorCode =
+    typeof obj.generatorCode === 'string' ? obj.generatorCode.trim() : '';
+  const validatorCode =
+    typeof obj.validatorCode === 'string' ? obj.validatorCode.trim() : '';
+  const checkerCode =
+    typeof obj.checkerCode === 'string' && obj.checkerCode.trim()
+      ? obj.checkerCode.trim()
+      : null;
+  const bruteForceCode =
+    typeof obj.bruteForceCode === 'string' && obj.bruteForceCode.trim()
+      ? obj.bruteForceCode.trim()
+      : null;
+
+  let sizeParam: SizeParamSpec | null = null;
+  if (obj.sizeParam && typeof obj.sizeParam === 'object' && !Array.isArray(obj.sizeParam)) {
+    const sp = obj.sizeParam as Record<string, unknown>;
+    const min = typeof sp.min === 'number' && Number.isFinite(sp.min) ? Math.max(0, Math.trunc(sp.min)) : 1;
+    const max = typeof sp.max === 'number' && Number.isFinite(sp.max) ? Math.max(min, Math.trunc(sp.max)) : Math.max(min, 100);
+    const defaultSmall =
+      typeof sp.defaultSmall === 'number' && Number.isFinite(sp.defaultSmall)
+        ? Math.max(min, Math.min(max, Math.trunc(sp.defaultSmall)))
+        : Math.max(min, Math.min(max, 12));
+    const defaultStress =
+      typeof sp.defaultStress === 'number' && Number.isFinite(sp.defaultStress)
+        ? Math.max(min, Math.min(max, Math.trunc(sp.defaultStress)))
+        : max;
+    sizeParam = {
+      name: typeof sp.name === 'string' && sp.name.trim() ? sp.name.trim() : 'n',
+      min,
+      max,
+      defaultSmall,
+      defaultStress,
+    };
+  }
+
+  const allowedProfiles = Array.isArray(obj.allowedProfiles)
+    ? obj.allowedProfiles.filter(
+        (p): p is TestProfile => typeof p === 'string' && VALID_PROFILES.has(p as TestProfile)
+      )
+    : [];
+
+  const ambiguities = Array.isArray(obj.ambiguities)
+    ? obj.ambiguities.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+    : [];
+
+  const hasGen = generatorCode.includes('def generate');
+  const hasVal = validatorCode.includes('def validate');
+  const supported = Boolean(obj.supported) && hasGen && hasVal;
+  const unsupportedReason =
+    typeof obj.unsupportedReason === 'string' && obj.unsupportedReason.trim()
+      ? obj.unsupportedReason.trim()
+      : supported
+        ? ''
+        : 'No valid test generator and input validator could be built from these constraints.';
+
+  return {
+    constraintSummary,
+    sizeParam,
+    allowedProfiles: allowedProfiles.length > 0 ? allowedProfiles : ['random'],
+    generatorCode,
+    validatorCode,
+    checkerCode,
+    bruteForceCode,
+    supported,
+    unsupportedReason,
+    ambiguities,
+  };
+}
+
+export async function requestTestPlan(
+  req: PlanTestsRequest,
+  signal?: AbortSignal
+): Promise<TestPlan> {
+  const res = await fetch('/api/plan-tests', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+    signal,
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(
+      (data as { error?: string }).error || `Test planning failed (${res.status}).`
+    );
+  }
+  return validateTestPlan(data);
+}
+
+export type PythonExecRunner = Pick<PyodideRunner, 'run'>;
+
+export async function runGeneratorInWorker(
+  runner: PythonExecRunner,
+  generatorCode: string,
+  seed: number,
+  size: number,
+  profile: TestProfile,
+  signal?: AbortSignal
+): Promise<{ inputText: string | null; error: string | null; cancelled?: boolean }> {
+  const harness = `
+import json, random
+${generatorCode}
+
+__bmc_out = generate(${Math.trunc(seed)}, ${Math.trunc(size)}, ${JSON.stringify(profile)})
+if not isinstance(__bmc_out, str):
+    __bmc_out = str(__bmc_out)
+print(__bmc_out, end="")
+`;
+  const res = await runner.run(harness, '', 2000, signal);
+  if (res.cancelled) {
+    return { inputText: null, error: res.error, cancelled: true };
+  }
+  if (res.error) {
+    return { inputText: null, error: `Generator error: ${res.error}` };
+  }
+  return { inputText: res.stdout, error: null };
+}
+
+export async function runValidatorInWorker(
+  runner: PythonExecRunner,
+  validatorCode: string,
+  inputText: string,
+  signal?: AbortSignal
+): Promise<{ valid: boolean; reason: string; error: string | null; cancelled?: boolean }> {
+  const harness = `
+import json, sys
+${validatorCode}
+
+__bmc_raw = sys.stdin.read()
+__bmc_res = validate(__bmc_raw)
+if isinstance(__bmc_res, tuple) and len(__bmc_res) >= 1:
+    __bmc_ok = bool(__bmc_res[0])
+    __bmc_msg = str(__bmc_res[1]) if len(__bmc_res) > 1 else ("ok" if __bmc_ok else "Invalid input")
+else:
+    __bmc_ok = bool(__bmc_res)
+    __bmc_msg = "ok" if __bmc_ok else "Invalid input"
+print(json.dumps({"valid": __bmc_ok, "reason": __bmc_msg}))
+`;
+  const res = await runner.run(harness, inputText, 2000, signal);
+  if (res.cancelled) {
+    return { valid: false, reason: 'Cancelled', error: res.error, cancelled: true };
+  }
+  if (res.error) {
+    return {
+      valid: false,
+      reason: `Validator crashed: ${res.error}`,
+      error: res.error,
+    };
+  }
+  try {
+    const parsed = JSON.parse(res.stdout.trim()) as { valid?: boolean; reason?: string };
+    return {
+      valid: Boolean(parsed.valid),
+      reason: typeof parsed.reason === 'string' ? parsed.reason : '',
+      error: null,
+    };
+  } catch {
+    return {
+      valid: false,
+      reason: 'Validator did not produce valid status output.',
+      error: 'Invalid validator output',
+    };
+  }
+}
+
+export async function runCheckerInWorker(
+  runner: PythonExecRunner,
+  checkerCode: string,
+  inputText: string,
+  studentStdout: string,
+  referenceStdout: string,
+  signal?: AbortSignal
+): Promise<{ ok: boolean; reason: string; error: string | null; cancelled?: boolean }> {
+  const harness = `
+import json, sys
+${checkerCode}
+
+__bmc_payload = json.loads(sys.stdin.read())
+__bmc_res = check(__bmc_payload["input"], __bmc_payload["student"], __bmc_payload["reference"])
+if isinstance(__bmc_res, tuple) and len(__bmc_res) >= 1:
+    __bmc_ok = bool(__bmc_res[0])
+    __bmc_msg = str(__bmc_res[1]) if len(__bmc_res) > 1 else ("ok" if __bmc_ok else "Wrong answer")
+else:
+    __bmc_ok = bool(__bmc_res)
+    __bmc_msg = "ok" if __bmc_ok else "Wrong answer"
+print(json.dumps({"ok": __bmc_ok, "reason": __bmc_msg}))
+`;
+  const payload = JSON.stringify({
+    input: inputText,
+    student: studentStdout,
+    reference: referenceStdout,
+  });
+  const res = await runner.run(harness, payload, 2000, signal);
+  if (res.cancelled) {
+    return { ok: false, reason: 'Cancelled', error: res.error, cancelled: true };
+  }
+  if (res.error) {
+    return { ok: false, reason: `Checker crashed: ${res.error}`, error: res.error };
+  }
+  try {
+    const parsed = JSON.parse(res.stdout.trim()) as { ok?: boolean; reason?: string };
+    return {
+      ok: Boolean(parsed.ok),
+      reason: typeof parsed.reason === 'string' ? parsed.reason : '',
+      error: null,
+    };
+  } catch {
+    return {
+      ok: false,
+      reason: 'Checker returned invalid output.',
+      error: 'Invalid checker output',
+    };
+  }
+}
+
+export async function generateValidatedSuite(
+  runner: PythonExecRunner,
+  plan: TestPlan,
+  baseSeed = 101,
+  randomCount = 6,
+  signal?: AbortSignal
+): Promise<{
+  cases: GeneratedTestCase[];
+  rejectedCount: number;
+  error: string | null;
+  cancelled?: boolean;
+}> {
+  if (!plan.supported || !plan.generatorCode.trim() || !plan.validatorCode.trim()) {
+    return {
+      cases: [],
+      rejectedCount: 0,
+      error:
+        plan.unsupportedReason ||
+        'No valid generator and validator exist for this problem.',
+    };
+  }
+
+  const smallSize = plan.sizeParam ? plan.sizeParam.defaultSmall : 1;
+  const minSize = plan.sizeParam ? plan.sizeParam.min : 1;
+  const maxSmallSize = plan.sizeParam
+    ? Math.min(plan.sizeParam.max, Math.max(minSize, 100))
+    : 1;
+
+  const edgeProfiles = plan.allowedProfiles.filter((p) => p !== 'random');
+  const requests: Array<{ profile: TestProfile; kind: 'edge' | 'random'; size: number; label: string; seed: number }> = [];
+
+  edgeProfiles.forEach((profile, idx) => {
+    const size =
+      profile === 'min'
+        ? minSize
+        : profile === 'max'
+          ? maxSmallSize
+          : smallSize;
+    requests.push({
+      profile,
+      kind: 'edge',
+      size,
+      label: PROFILE_LABELS[profile],
+      seed: baseSeed + idx + 1,
+    });
+  });
+
+  for (let i = 0; i < randomCount; i++) {
+    const sz =
+      plan.sizeParam && plan.sizeParam.max > minSize
+        ? Math.min(
+            plan.sizeParam.max,
+            minSize + ((i * 3 + 2) % Math.max(1, smallSize - minSize + 4))
+          )
+        : smallSize;
+    requests.push({
+      profile: 'random',
+      kind: 'random',
+      size: sz,
+      label: `Random #${i + 1}`,
+      seed: baseSeed + 100 + i,
+    });
+  }
+
+  const cases: GeneratedTestCase[] = [];
+  let rejectedCount = 0;
+
+  for (let idx = 0; idx < requests.length; idx++) {
+    if (signal?.aborted) {
+      return { cases, rejectedCount, error: 'Cancelled', cancelled: true };
+    }
+    const req = requests[idx];
+    const gen = await runGeneratorInWorker(
+      runner,
+      plan.generatorCode,
+      req.seed,
+      req.size,
+      req.profile,
+      signal
+    );
+    if (gen.cancelled) {
+      return { cases, rejectedCount, error: 'Cancelled', cancelled: true };
+    }
+    if (gen.error || gen.inputText === null) {
+      return {
+        cases: [],
+        rejectedCount,
+        error: gen.error || 'Generator failed to produce test input.',
+      };
+    }
+
+    const val = await runValidatorInWorker(
+      runner,
+      plan.validatorCode,
+      gen.inputText,
+      signal
+    );
+    if (val.cancelled) {
+      return { cases, rejectedCount, error: 'Cancelled', cancelled: true };
+    }
+    if (val.error) {
+      return {
+        cases: [],
+        rejectedCount,
+        error: val.error,
+      };
+    }
+    if (!val.valid) {
+      rejectedCount++;
+      continue;
+    }
+
+    cases.push({
+      id: `${req.kind}-${req.profile}-${idx}`,
+      label: req.label,
+      kind: req.kind,
+      profile: req.profile,
+      seed: req.seed,
+      stdin: gen.inputText,
+    });
+  }
+
+  if (cases.length === 0) {
+    return {
+      cases: [],
+      rejectedCount,
+      error: `All generated test inputs were rejected by the input validator (${rejectedCount} rejected). Review the input format and constraints or clarify ambiguities.`,
+    };
+  }
+
+  return { cases, rejectedCount, error: null };
+}

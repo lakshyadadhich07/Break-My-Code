@@ -9,8 +9,10 @@ import {
   CartesianGrid,
 } from 'recharts';
 import { Gauge, Play, Square, AlertTriangle } from 'lucide-react';
-import { pyodideRunner } from '../lib/pyodideRunner';
-import { type ConstraintSchema, generateInputFromSchema } from '../lib/schema';
+import { Judge0QuotaError, judge0Runner } from '../lib/judge0Client.ts';
+import { pyodideRunner } from '../lib/pyodideRunner.ts';
+import { runGeneratorInWorker, runValidatorInWorker } from '../lib/testPlanner.ts';
+import type { SupportedLanguage, TestPlan } from '../lib/types.ts';
 
 interface TimingPoint {
   n: number;
@@ -18,19 +20,23 @@ interface TimingPoint {
 }
 
 interface SpeedLabPanelProps {
-  userCode: string;
-  schema: ConstraintSchema;
+  executableCode: string;
+  language: SupportedLanguage;
+  isDriverReady: boolean;
+  driverError?: string;
+  testPlan: TestPlan | null;
   timeLimitSec: number;
-  seed: number;
+  onQuotaUpdate?: () => void;
 }
 
-const BENCH_SIZES = [50, 100, 200, 400, 800];
-
 export function SpeedLabPanel({
-  userCode,
-  schema,
+  executableCode,
+  language,
+  isDriverReady,
+  driverError,
+  testPlan,
   timeLimitSec,
-  seed,
+  onQuotaUpdate,
 }: SpeedLabPanelProps) {
   const [timings, setTimings] = useState<TimingPoint[]>([]);
   const [isRunning, setIsRunning] = useState(false);
@@ -38,16 +44,39 @@ export function SpeedLabPanel({
   const abortRef = useRef<AbortController | null>(null);
 
   const maxConstraintN = useMemo(() => {
-    const arrField = schema.fields.find((f) => f.type === 'array' || f.type === 'string');
-    if (arrField && (arrField.type === 'array' || arrField.type === 'string')) {
-      return Math.max(100, arrField.lengthMax);
+    if (testPlan?.sizeParam) {
+      return Math.max(10, testPlan.sizeParam.max);
     }
     return 100000;
-  }, [schema]);
+  }, [testPlan]);
 
   const [sliderN, setSliderN] = useState<number>(Math.min(10000, maxConstraintN));
 
+  const benchSizes = useMemo(() => {
+    if (!testPlan?.sizeParam) return [];
+    const minN = Math.max(1, testPlan.sizeParam.min);
+    const maxN = Math.min(testPlan.sizeParam.max, 800);
+    const base = [50, 100, 200, 400, 800]
+      .map((s) => Math.max(minN, Math.min(maxN, s)))
+      .filter((v, idx, arr) => arr.indexOf(v) === idx);
+    return base.length > 0 ? base : [minN];
+  }, [testPlan]);
+
   const runBenchmark = async () => {
+    if (!isDriverReady) {
+      setError(
+        driverError || 'Confirm your LeetCode signature or fix unsupported types first.'
+      );
+      return;
+    }
+
+    if (!testPlan || !testPlan.supported || !testPlan.sizeParam) {
+      setError(
+        'No valid test generator and size parameter are available for this problem yet. Run "Break it" first to build a validated generator.'
+      );
+      return;
+    }
+
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -56,28 +85,87 @@ export function SpeedLabPanel({
     setError(null);
     setTimings([]);
 
-    const results: TimingPoint[] = [];
     try {
-      for (const size of BENCH_SIZES) {
+      const inputs: Array<{ size: number; stdin: string }> = [];
+      for (const size of benchSizes) {
         if (controller.signal.aborted) break;
-        const sizedSchema: ConstraintSchema = {
-          fields: schema.fields.map((f) =>
-            f.type === 'array' || f.type === 'string'
-              ? { ...f, lengthMin: size, lengthMax: size }
-              : f
-          ),
-        };
-        const input = generateInputFromSchema(sizedSchema, seed + size, 'random');
-        const res = await pyodideRunner.run(userCode, input, 3000, controller.signal);
-        if (controller.signal.aborted || res.cancelled) {
-          break;
+
+        const gen = await runGeneratorInWorker(
+          pyodideRunner,
+          testPlan.generatorCode,
+          42 + size,
+          size,
+          'random',
+          controller.signal
+        );
+        if (controller.signal.aborted || gen.cancelled) return;
+        if (gen.error || gen.inputText === null) {
+          setError(gen.error || `Failed to generate benchmark input at size=${size}`);
+          return;
         }
-        if (res.error) {
-          setError(`Failed at n=${size}: ${res.error}`);
-          break;
+
+        const val = await runValidatorInWorker(
+          pyodideRunner,
+          testPlan.validatorCode,
+          gen.inputText,
+          controller.signal
+        );
+        if (controller.signal.aborted || val.cancelled) return;
+        if (!val.valid) {
+          setError(`Generated benchmark input at size=${size} failed validation: ${val.reason}`);
+          return;
         }
-        results.push({ n: size, durationMs: res.durationMs });
-        setTimings([...results]);
+
+        inputs.push({ size, stdin: gen.inputText });
+      }
+
+      if (controller.signal.aborted || inputs.length === 0) return;
+
+      if (language === 'python') {
+        const results: TimingPoint[] = [];
+        for (const item of inputs) {
+          if (controller.signal.aborted) break;
+          const res = await pyodideRunner.run(
+            executableCode,
+            item.stdin,
+            Math.max(1000, timeLimitSec * 1000),
+            controller.signal
+          );
+          if (controller.signal.aborted || res.cancelled) break;
+          if (res.error) {
+            setError(`Failed at size=${item.size}: ${res.error}`);
+            break;
+          }
+          results.push({ n: item.size, durationMs: res.durationMs });
+          setTimings([...results]);
+        }
+      } else {
+        const batchResults = await judge0Runner.runBatch(
+          language,
+          executableCode,
+          inputs.map((i) => i.stdin),
+          Math.max(1, timeLimitSec),
+          controller.signal
+        );
+        onQuotaUpdate?.();
+        const points: TimingPoint[] = [];
+        for (let idx = 0; idx < batchResults.length; idx++) {
+          const r = batchResults[idx];
+          if (r.cancelled) break;
+          if (r.error) {
+            setError(`Failed at size=${inputs[idx].size}: ${r.error}`);
+            break;
+          }
+          points.push({ n: inputs[idx].size, durationMs: r.durationMs });
+        }
+        setTimings(points);
+      }
+    } catch (err) {
+      if (err instanceof Judge0QuotaError) {
+        onQuotaUpdate?.();
+        setError(err.message);
+      } else if (!controller.signal.aborted) {
+        setError(err instanceof Error ? err.message : 'Benchmark failed.');
       }
     } finally {
       if (abortRef.current === controller) {
@@ -94,7 +182,6 @@ export function SpeedLabPanel({
     setIsRunning(false);
   };
 
-  // Simple power-law / linear-or-quadratic fit from measured points
   const { estimatedMs, verdict, verdictClass } = useMemo(() => {
     if (timings.length < 2) {
       return {
@@ -110,7 +197,6 @@ export function SpeedLabPanel({
     const ratioT = Math.max(1, last.durationMs) / Math.max(1, first.durationMs);
     const exponent = Math.max(0.5, Math.min(2.5, Math.log(ratioT) / Math.log(ratioN)));
 
-    // Browser Python is ~5x slower than native/server Python; scale conservatively
     const rawEst = last.durationMs * Math.pow(sliderN / last.n, exponent);
     const estMs = Math.round(rawEst);
     const limitMs = timeLimitSec * 1000;
@@ -130,14 +216,18 @@ export function SpeedLabPanel({
         <div className="card-header">
           <span className="section-pill">
             <Gauge size={14} />
-            SPEED LAB (BROWSER PYTHON BENCHMARK)
+            SPEED LAB ({language === 'python' ? 'BROWSER PYTHON' : `${language.toUpperCase()} VIA SERVER JUDGE`})
           </span>
           {!isRunning ? (
-            <button className="btn btn-primary" onClick={runBenchmark}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={runBenchmark}
+            >
               <Play size={15} /> Run Benchmark
             </button>
           ) : (
-            <button className="btn btn-coral" onClick={handleStopBenchmark}>
+            <button type="button" className="btn btn-coral" onClick={handleStopBenchmark}>
               <Square size={15} /> Stop
             </button>
           )}
@@ -145,12 +235,13 @@ export function SpeedLabPanel({
 
         <div className="card-body">
           <p className="muted" style={{ margin: 0, fontSize: '0.85rem' }}>
-            Note: Browser Python (Pyodide) is slower than a real judge. Use the curve
-            shape and verdict as a guide, not exact judge milliseconds.
+            {language === 'python'
+              ? 'Note: Browser Python (Pyodide) is slower than a real judge. Use the curve shape and verdict as a guide.'
+              : 'Measured on the server judge across validated input sizes.'}
           </p>
 
           {error && (
-            <div className="banner-error">
+            <div className="banner-error" role="alert">
               <AlertTriangle size={15} />
               <span>{error}</span>
             </div>
@@ -182,7 +273,7 @@ export function SpeedLabPanel({
               </ResponsiveContainer>
             ) : (
               <div className="loading-box" style={{ height: '100%', justifyContent: 'center' }}>
-                Click “Run Benchmark” to measure runtime across input sizes.
+                Click “Run Benchmark” to measure runtime across validated input sizes.
               </div>
             )}
           </div>
@@ -195,13 +286,14 @@ export function SpeedLabPanel({
         </div>
         <div className="card-body">
           <label className="field-label">
-            Input Size n = {sliderN.toLocaleString()} (max {maxConstraintN.toLocaleString()})
+            Input Size {testPlan?.sizeParam?.name ?? 'n'} = {sliderN.toLocaleString()} (max{' '}
+            {maxConstraintN.toLocaleString()})
             <input
               type="range"
               min={10}
               max={maxConstraintN}
               step={Math.max(1, Math.floor(maxConstraintN / 100))}
-              value={sliderN}
+              value={Math.min(sliderN, maxConstraintN)}
               onChange={(e) => setSliderN(Number(e.target.value))}
             />
           </label>
@@ -209,7 +301,7 @@ export function SpeedLabPanel({
           <div className="verdict-summary-box">
             <div>
               <div className="muted" style={{ fontSize: '0.8rem' }}>
-                Estimated Browser Time
+                Estimated Time
               </div>
               <div style={{ fontSize: '1.4rem', fontWeight: 700 }}>
                 {estimatedMs !== null ? `${estimatedMs.toLocaleString()} ms` : '—'}

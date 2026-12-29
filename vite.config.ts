@@ -15,13 +15,17 @@ function localApiPlugin(): Plugin {
 
       server.middlewares.use(async (req, res, next) => {
         const urlPath = req.url?.split('?')[0];
-        if (urlPath !== '/api/extract' && urlPath !== '/api/coach') {
+        const routeMap: Record<string, string> = {
+          '/api/extract': './api/extract.ts',
+          '/api/coach': './api/coach.ts',
+          '/api/plan-tests': './api/plan-tests.ts',
+          '/api/judge0': './api/judge0.ts',
+        };
+        const moduleRelPath = urlPath ? routeMap[urlPath] : undefined;
+        if (!moduleRelPath) {
           next();
           return;
         }
-
-        const moduleRelPath =
-          urlPath === '/api/extract' ? './api/extract.ts' : './api/coach.ts';
 
         try {
           const chunks: Buffer[] = [];

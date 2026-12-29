@@ -1,5 +1,6 @@
 import { motion } from 'framer-motion';
 import { History, Trash2, ArrowUpRight } from 'lucide-react';
+import { ERROR_CATEGORY_LABELS } from '../lib/errorClassifier';
 import { type BugSession, getRecurringPatterns } from '../lib/history';
 
 interface PatternsPanelProps {
@@ -49,7 +50,7 @@ export function PatternsPanel({
               className="setup-card"
             >
               <div className="card-header">
-                <span style={{ textTransform: 'capitalize' }}>{p.tag}</span>
+                <span>{p.label}</span>
                 <span className="brand-badge">{p.count}×</span>
               </div>
               <div className="card-body">
@@ -80,7 +81,7 @@ export function PatternsPanel({
               <div key={s.id} className="history-row">
                 <div>
                   <strong>{s.problemTitle}</strong>{' '}
-                  <span className="brand-badge">{s.bugTag}</span>
+                  <span className="brand-badge">{ERROR_CATEGORY_LABELS[s.bugTag]}</span>
                 </div>
                 <button className="chip-btn" onClick={() => onReopenSession(s)}>
                   Reopen <ArrowUpRight size={12} />
