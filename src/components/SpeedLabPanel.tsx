@@ -9,7 +9,11 @@ import {
   CartesianGrid,
 } from 'recharts';
 import { Gauge, Play, Square, AlertTriangle } from 'lucide-react';
-import { Judge0QuotaError, judge0Runner } from '../lib/judge0Client.ts';
+import {
+  Judge0QuotaError,
+  Judge0ServiceError,
+  judge0Runner,
+} from '../lib/judge0Client.ts';
 import { pyodideRunner } from '../lib/pyodideRunner.ts';
 import { runGeneratorInWorker, runValidatorInWorker } from '../lib/testPlanner.ts';
 import type { SupportedLanguage, TestPlan } from '../lib/types.ts';
@@ -161,7 +165,7 @@ export function SpeedLabPanel({
         setTimings(points);
       }
     } catch (err) {
-      if (err instanceof Judge0QuotaError) {
+      if (err instanceof Judge0QuotaError || err instanceof Judge0ServiceError) {
         onQuotaUpdate?.();
         setError(err.message);
       } else if (!controller.signal.aborted) {

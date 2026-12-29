@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Judge0QuotaError, Judge0SessionRunner } from '../judge0Client.ts';
+import {
+  Judge0QuotaError,
+  Judge0ServiceError,
+  Judge0SessionRunner,
+  SHRINK_RESERVE_RUNS,
+} from '../judge0Client.ts';
 
 describe('Judge0SessionRunner batching, caching, and quota limits', () => {
   afterEach(() => {
@@ -125,6 +130,78 @@ describe('Judge0SessionRunner batching, caching, and quota limits', () => {
       runner.compile('javascript', 'console.log(1)', 1)
     ).rejects.toThrow('Judge0 quota reached');
     expect(runner.getQuotaStatus().exhausted).toBe(true);
+  });
+
+  it('reserves shrink budget so initial suite cannot starve shrinking', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          results: Array.from({ length: 4 }, (_, i) => ({
+            id: String(i),
+            stdout: 'ok',
+            stderr: '',
+            compileOutput: '',
+            error: null,
+            compileError: false,
+            timedOut: false,
+            memoryLimitExceeded: false,
+            durationMs: 5,
+            memoryKb: 1000,
+            statusId: 3,
+            statusDescription: 'Accepted',
+          })),
+        }),
+      })
+    );
+
+    const runner = new Judge0SessionRunner(25);
+    // With 25 total runs and 20 reserved for shrinking, only 2 dual-program cases fit initially
+    expect(runner.getAvailableSuiteCases(2, SHRINK_RESERVE_RUNS)).toBe(2);
+
+    // Attempting 6 uncached runs while reserving 20 must throw quota error without spending budget
+    await expect(
+      runner.runBatch('cpp', 'int main(){}', ['1', '2', '3', '4', '5', '6'], 1, undefined, {
+        reserveRuns: SHRINK_RESERVE_RUNS,
+      })
+    ).rejects.toBeInstanceOf(Judge0QuotaError);
+    expect(runner.getQuotaStatus().used).toBe(0);
+
+    // Batch of 4 fits within the 5 non-reserved runs
+    await runner.runBatch('cpp', 'int main(){}', ['1', '2', '3', '4'], 1, undefined, {
+      reserveRuns: SHRINK_RESERVE_RUNS,
+    });
+    expect(runner.getQuotaStatus().used).toBe(4);
+    // Reserved runs remain spendable for shrinking
+    await runner.runOne('cpp', 'int main(){}', 'shrink-1', 1);
+    expect(runner.getQuotaStatus().used).toBe(5);
+  });
+
+  it('retries transient 502/503 and throws Judge0ServiceError without charging run budget on failure', async () => {
+    let calls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async () => {
+        calls++;
+        return {
+          ok: false,
+          status: 503,
+          json: async () => ({
+            serviceUnavailable: true,
+            error: 'Execution service temporarily unavailable.',
+          }),
+        };
+      })
+    );
+
+    const runner = new Judge0SessionRunner(10);
+    await expect(runner.compile('java', 'class Main {}', 1)).rejects.toBeInstanceOf(
+      Judge0ServiceError
+    );
+    expect(calls).toBe(3); // 1 initial + 2 retries
+    expect(runner.getQuotaStatus().used).toBe(0);
+    expect(runner.getQuotaStatus().exhausted).toBe(false);
   });
 
   it('cancels cleanly when AbortSignal aborts', async () => {

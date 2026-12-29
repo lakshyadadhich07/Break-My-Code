@@ -16,7 +16,13 @@ import {
   ArrowLeft,
 } from 'lucide-react';
 import { pyodideRunner, type RunResult, type WorkerStatus } from './lib/pyodideRunner';
-import { Judge0QuotaError, judge0Runner } from './lib/judge0Client';
+import {
+  type BatchRunOptions,
+  Judge0QuotaError,
+  Judge0ServiceError,
+  SHRINK_RESERVE_RUNS,
+  judge0Runner,
+} from './lib/judge0Client';
 import {
   detectCodeStyle,
   extractMethodSignature,
@@ -254,7 +260,8 @@ async function runBatchProgram(
   code: string,
   stdins: string[],
   timeLimitSec: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  batchOpts?: BatchRunOptions
 ): Promise<RunResult[]> {
   if (lang === 'python') {
     const out: RunResult[] = [];
@@ -265,7 +272,14 @@ async function runBatchProgram(
     }
     return out;
   }
-  return judge0Runner.runBatch(languageOrThrow(lang), code, stdins, timeLimitSec, signal);
+  return judge0Runner.runBatch(
+    languageOrThrow(lang),
+    code,
+    stdins,
+    timeLimitSec,
+    signal,
+    batchOpts
+  );
 }
 
 function languageOrThrow(lang: SupportedLanguage): SupportedLanguage {
@@ -551,7 +565,32 @@ export function App() {
         return;
       }
 
-      const suite = suiteResult.cases;
+      let suite = suiteResult.cases;
+      const judge0Sides =
+        (prepared.studentLang !== 'python' ? 1 : 0) +
+        (prepared.refLang !== 'python' ? 1 : 0);
+
+      if (judge0Sides > 0) {
+        const availableCases = judge0Runner.getAvailableSuiteCases(
+          judge0Sides,
+          SHRINK_RESERVE_RUNS
+        );
+        if (availableCases <= 0) {
+          const qs = judge0Runner.getQuotaStatus();
+          setRunnerNotice(
+            `Not enough server runs left (${qs.remaining}/${qs.limit} left, ${SHRINK_RESERVE_RUNS} reserved for shrinking). Reset the run budget to start testing.`
+          );
+          setProgressText('Stopped: execution budget low.');
+          return;
+        }
+        if (suite.length > availableCases) {
+          suite = suite.slice(0, availableCases);
+          setRunnerNotice(
+            `Running ${suite.length} of ${suiteResult.cases.length} tests to keep ${SHRINK_RESERVE_RUNS} server runs reserved for shrinking.`
+          );
+        }
+      }
+
       setCustomTestInput(suite[0].stdin);
       const initialTiles: TestTile[] = suite.map((t) => ({
         id: t.id,
@@ -578,12 +617,14 @@ export function App() {
         setProgressText(`Running ${suite.length} tests in batch…`);
         setTestTiles((prev) => prev.map((t) => ({ ...t, status: 'running' })));
         const stdins = suite.map((s) => s.stdin);
+        const reserveForRef = prepared.refLang !== 'python' ? suite.length : 0;
         studentResults = await runBatchProgram(
           prepared.studentLang,
           prepared.studentExecCode,
           stdins,
           stateToRun.timeLimitSec,
-          signal
+          signal,
+          { reserveRuns: SHRINK_RESERVE_RUNS + reserveForRef }
         );
         refreshQuota();
         if (signal.aborted) {
@@ -595,7 +636,8 @@ export function App() {
           prepared.refExecCode,
           stdins,
           stateToRun.timeLimitSec,
-          signal
+          signal,
+          { reserveRuns: SHRINK_RESERVE_RUNS }
         );
         refreshQuota();
         if (signal.aborted) {
@@ -756,7 +798,15 @@ export function App() {
         let latestU = cmp.uRes;
         let latestR = cmp.rRes;
 
-        const shrinkMaxRuns = useBatchMode ? 12 : 40;
+        const shrinkMaxRuns = useBatchMode
+          ? Math.max(
+              1,
+              Math.min(
+                15,
+                Math.floor(judge0Runner.getQuotaStatus().remaining / Math.max(1, judge0Sides))
+              )
+            )
+          : 40;
         let shrinkSmallest = tc.stdin;
         try {
           const shrinkRes = await shrinkFailingInput(tc.stdin, {
@@ -844,9 +894,9 @@ export function App() {
           });
           shrinkSmallest = shrinkRes.smallestStdin;
         } catch (err) {
-          if (err instanceof Judge0QuotaError) {
+          if (err instanceof Judge0QuotaError || err instanceof Judge0ServiceError) {
             setRunnerNotice(
-              `${err.message} Showing the smallest failing case found before the limit was reached.`
+              `${err.message} Showing the smallest failing case found before the runner stopped.`
             );
           } else {
             throw err;
@@ -896,12 +946,22 @@ export function App() {
       }
     } catch (err) {
       refreshQuota();
+      setTestTiles((prev) =>
+        prev.map((t) => (t.status === 'running' ? { ...t, status: 'pending' } : t))
+      );
       if (err instanceof Judge0QuotaError) {
         setRunnerNotice(err.message);
         setProgressText('Execution quota used up.');
+      } else if (err instanceof Judge0ServiceError) {
+        setRunnerNotice(err.message);
+        setProgressText('Execution service unavailable — your code was not judged.');
       } else if (!signal.aborted) {
-        setRunnerNotice(err instanceof Error ? err.message : 'Execution failed.');
-        setProgressText('Stopped due to execution error.');
+        setRunnerNotice(
+          err instanceof Error
+            ? `Execution service error: ${err.message}. Your code was not judged.`
+            : 'Execution service failed.'
+        );
+        setProgressText('Stopped due to service error.');
       }
     } finally {
       if (runAbortRef.current?.signal === signal) {
@@ -1048,7 +1108,7 @@ export function App() {
       }
     } catch (err) {
       refreshQuota();
-      if (err instanceof Judge0QuotaError) {
+      if (err instanceof Judge0QuotaError || err instanceof Judge0ServiceError) {
         setRunnerNotice(err.message);
       } else if (!signal.aborted) {
         setRunnerNotice(err instanceof Error ? err.message : 'Single run failed.');
@@ -1652,7 +1712,12 @@ function ResultCard({ title, result }: { title: string; result: RunResult | null
     <div className={`result-card ${result.error ? 'result-error' : ''}`}>
       <div className="card-header">
         <span>{title}</span>
-        <span className="timing">{result.durationMs} ms</span>
+        <span className="timing">
+          {result.durationMs} ms
+          {typeof result.memoryKb === 'number'
+            ? ` · ~${Math.round(result.memoryKb)} KB (approx.)`
+            : ''}
+        </span>
       </div>
       <div className="result-body">
         {result.error ? (

@@ -21,6 +21,8 @@ export const ERROR_CATEGORY_LABELS: Record<ErrorCategory, string> = {
   uncertain: 'Uncertain',
 };
 
+export const MIN_ENFORCED_MEMORY_LIMIT_KB = 524_288; // 512 MB
+
 export interface FailureEvidence {
   compileError?: boolean;
   timedOut?: boolean;
@@ -80,12 +82,13 @@ export function classifyErrorCategory(evidence: FailureEvidence): {
     evidence.memoryLimitExceeded ||
     (typeof evidence.measuredPeakKb === 'number' &&
       typeof evidence.memoryLimitKb === 'number' &&
-      evidence.memoryLimitKb > 0 &&
+      evidence.memoryLimitKb >= MIN_ENFORCED_MEMORY_LIMIT_KB &&
       evidence.measuredPeakKb > evidence.memoryLimitKb)
   ) {
     return {
       category: 'memory_limit',
-      reason: 'Memory usage exceeded the allowed limit.',
+      reason:
+        'Memory limit status or out-of-memory failure reported (approximate; limits below 512 MB are not enforced).',
     };
   }
 

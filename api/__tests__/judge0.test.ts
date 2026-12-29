@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import judge0Handler, {
   buildJudge0Headers,
+  fetchWithRetry,
   mapJudge0SubmissionToResult,
 } from '../judge0.ts';
 
@@ -49,7 +50,8 @@ describe('mapJudge0SubmissionToResult', () => {
     });
     expect(tle.timedOut).toBe(true);
 
-    const mem = mapJudge0SubmissionToResult(
+    // Limits below 512 MB (524,288 KB) are not enforced and must not report exact memory_limit
+    const memBelow512 = mapJudge0SubmissionToResult(
       'c4',
       {
         memory: 300_000,
@@ -57,7 +59,84 @@ describe('mapJudge0SubmissionToResult', () => {
       },
       256_000
     );
-    expect(mem.memoryLimitExceeded).toBe(true);
+    expect(memBelow512.memoryLimitExceeded).toBe(false);
+    expect(memBelow512.memoryApproximate).toBe(true);
+
+    // Explicitly enforced >= 512 MB or judge MLE status still surfaces approximate MLE
+    const memJudgeStatus = mapJudge0SubmissionToResult('c5', {
+      memory: 540_000,
+      status: { id: 3, description: 'Accepted' },
+    }, 524_288);
+    expect(memJudgeStatus.memoryLimitExceeded).toBe(true);
+    expect(memJudgeStatus.error).toContain('approximate');
+  });
+});
+
+describe('fetchWithRetry backoff on 429/502/503', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('retries transient 429/502/503 with exponential backoff and succeeds on recovery', async () => {
+    const delays: number[] = [];
+    let attempt = 0;
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      attempt++;
+      if (attempt === 1) return { status: 502, ok: false, headers: new Headers() };
+      if (attempt === 2) return { status: 503, ok: false, headers: new Headers() };
+      return { status: 200, ok: true, headers: new Headers() };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await fetchWithRetry('https://example.com', {}, {
+      maxRetries: 3,
+      baseDelayMs: 100,
+      sleepFn: async (ms) => {
+        delays.push(ms);
+      },
+    });
+    expect(res.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(delays).toEqual([100, 200]);
+  });
+
+  it('stops after maxRetries on persistent 502 and returns plain serviceUnavailable error', async () => {
+    process.env.JUDGE0_API_URL = 'https://api.onlinecompiler.io';
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.endsWith('/languages')) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      return {
+        ok: false,
+        status: 502,
+        headers: new Headers(),
+        text: async () => '<html><body>502 Bad Gateway</body></html>',
+      };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let statusCode = 200;
+    let payload: Record<string, unknown> = {};
+    const res = {
+      status(c: number) {
+        statusCode = c;
+        return res;
+      },
+      json(d: unknown) {
+        payload = d as Record<string, unknown>;
+      },
+    };
+    await judge0Handler(
+      {
+        method: 'POST',
+        headers: { 'x-forwarded-for': '8.8.8.8' },
+        body: { action: 'compile', language: 'cpp', code: 'int main(){}', timeLimitSec: 1 },
+      },
+      res
+    );
+    expect(statusCode).toBe(503);
+    expect(payload.serviceUnavailable).toBe(true);
+    expect(String(payload.error)).not.toContain('<html>');
   });
 });
 

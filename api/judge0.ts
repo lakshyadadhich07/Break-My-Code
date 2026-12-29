@@ -18,6 +18,7 @@ export interface Judge0CaseResult {
   compileError: boolean;
   timedOut: boolean;
   memoryLimitExceeded: boolean;
+  memoryApproximate: boolean;
   durationMs: number;
   memoryKb: number | null;
   statusId: number;
@@ -60,6 +61,11 @@ const MAX_CODE_CHARS = 60_000;
 const MAX_STDIN_CHARS = 250_000;
 const MAX_BATCH_CASES = 20;
 const POLL_MAX_WAIT_MS = 25_000;
+const ENFORCED_MEMORY_MIN_KB = 524_288; // 512 MB
+
+const TRANSIENT_STATUSES = new Set([429, 502, 503]);
+const DEFAULT_MAX_RETRIES = 3;
+const DEFAULT_BACKOFF_BASE_MS = 350;
 
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX = 40;
@@ -119,16 +125,68 @@ function decodeBase64(b64: string | null | undefined): string {
   }
 }
 
+export interface RetryOptions {
+  maxRetries?: number;
+  baseDelayMs?: number;
+  sleepFn?: (ms: number) => Promise<void>;
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseRetryAfterMs(headerVal: string | null): number | null {
+  if (!headerVal) return null;
+  const secs = Number(headerVal.trim());
+  if (Number.isFinite(secs) && secs >= 0) {
+    return Math.min(3000, Math.round(secs * 1000));
+  }
+  return null;
+}
+
+export async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  options: RetryOptions = {}
+): Promise<Response> {
+  const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+  const baseDelayMs = options.baseDelayMs ?? DEFAULT_BACKOFF_BASE_MS;
+  const sleep = options.sleepFn ?? defaultSleep;
+
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await fetch(url, init);
+      if (!TRANSIENT_STATUSES.has(res.status) || attempt === maxRetries) {
+        return res;
+      }
+      const retryAfter = parseRetryAfterMs(res.headers?.get?.('retry-after') ?? null);
+      const delay = retryAfter ?? baseDelayMs * Math.pow(2, attempt);
+      await sleep(delay);
+    } catch (err) {
+      lastError = err;
+      if (attempt === maxRetries) throw err;
+      await sleep(baseDelayMs * Math.pow(2, attempt));
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Request failed after retries');
+}
+
 async function resolveLanguageIds(
   baseUrl: string,
-  headers: Record<string, string>
+  headers: Record<string, string>,
+  retryOpts?: RetryOptions
 ): Promise<Record<SupportedLanguage, number>> {
   const cached = languageCache.get(baseUrl);
   if (cached) return cached;
 
   const resolved: Record<SupportedLanguage, number> = { ...DEFAULT_LANG_IDS };
   try {
-    const res = await fetch(`${baseUrl}/languages`, { headers });
+    const res = await fetchWithRetry(
+      `${baseUrl}/languages`,
+      { headers },
+      { maxRetries: 1, baseDelayMs: 250, ...retryOpts }
+    );
     if (res.ok) {
       const langs = (await res.json()) as Array<{
         id?: number;
@@ -187,11 +245,14 @@ export function mapJudge0SubmissionToResult(
 
   const compileError = statusId === 6;
   const timedOut = statusId === 5;
+  // Memory limits below 512 MB are not enforced by this runner; never report <512 MB peak comparisons as exact verdicts.
+  const exceedsEnforcedLimit =
+    typeof memoryLimitKb === 'number' &&
+    memoryLimitKb >= ENFORCED_MEMORY_MIN_KB &&
+    memoryKb !== null &&
+    memoryKb > memoryLimitKb;
   const memoryLimitExceeded =
-    (typeof memoryLimitKb === 'number' &&
-      memoryLimitKb > 0 &&
-      memoryKb !== null &&
-      memoryKb > memoryLimitKb) ||
+    exceedsEnforcedLimit ||
     /memory limit/i.test(statusDescription) ||
     /bad_alloc|OutOfMemoryError/i.test(stderr);
 
@@ -201,7 +262,7 @@ export function mapJudge0SubmissionToResult(
   } else if (timedOut) {
     error = `Time Limit Exceeded (${statusDescription})`;
   } else if (memoryLimitExceeded) {
-    error = `Memory Limit Exceeded (${memoryKb ?? '?'} KB)`;
+    error = `Memory Limit Exceeded (${memoryKb ?? '?'} KB reported; approximate — limits below 512 MB are not enforced)`;
   } else if (statusId !== 3 && statusId !== 4) {
     const parts = [statusDescription, stderr.trim(), message.trim()].filter(Boolean);
     error = parts.join('\n') || `Runtime Error (status ${statusId})`;
@@ -216,6 +277,7 @@ export function mapJudge0SubmissionToResult(
     compileError,
     timedOut,
     memoryLimitExceeded,
+    memoryApproximate: true,
     durationMs,
     memoryKb,
     statusId,
@@ -228,6 +290,32 @@ function isQuotaStatus(status: number, bodyText: string): boolean {
   return /quota|rate\s*limit|exceeded.*monthly|too many requests|limit reached/i.test(
     bodyText
   );
+}
+
+function sendTransientFailure(
+  res: ResLike,
+  status: number,
+  bodyText: string,
+  context: string
+) {
+  if (isQuotaStatus(status, bodyText)) {
+    return res.status(429).json({
+      error:
+        'The code execution service is busy or out of quota. Wait a short while and try again.',
+      quotaExhausted: true,
+    });
+  }
+  if (status === 502 || status === 503 || status === 504) {
+    return res.status(503).json({
+      error: `The code execution service is temporarily unavailable (${status} during ${context}). Your code was not judged — please try again shortly.`,
+      serviceUnavailable: true,
+    });
+  }
+  const cleanSnippet = bodyText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240);
+  return res.status(502).json({
+    error: `Code execution service error (${status} during ${context})${cleanSnippet ? `: ${cleanSnippet}` : '.'}`,
+    serviceUnavailable: true,
+  });
 }
 
 export default async function handler(req: ReqLike, res: ResLike) {
@@ -313,9 +401,14 @@ export default async function handler(req: ReqLike, res: ResLike) {
     ? Math.max(0.25, Math.min(10, rawLimit))
     : 1;
   const wallTimeLimit = Math.min(15, Math.max(cpuTimeLimit + 2, cpuTimeLimit * 2));
-  const memoryLimitKb =
+  const rawMemLimitKb =
     typeof body.memoryLimitKb === 'number' && Number.isFinite(body.memoryLimitKb)
-      ? Math.max(16_384, Math.min(512_000, Math.trunc(body.memoryLimitKb)))
+      ? Math.trunc(body.memoryLimitKb)
+      : undefined;
+  // Do not pass memory_limit below 512 MB since hosted service does not enforce smaller limits.
+  const enforcedMemoryLimitKb =
+    rawMemLimitKb !== undefined && rawMemLimitKb >= ENFORCED_MEMORY_MIN_KB
+      ? Math.min(1_048_576, rawMemLimitKb)
       : undefined;
 
   let headers: Record<string, string>;
@@ -345,11 +438,11 @@ export default async function handler(req: ReqLike, res: ResLike) {
         stdin: encodeBase64(c.stdin),
         cpu_time_limit: cpuTimeLimit,
         wall_time_limit: wallTimeLimit,
-        ...(memoryLimitKb ? { memory_limit: memoryLimitKb } : {}),
+        ...(enforcedMemoryLimitKb ? { memory_limit: enforcedMemoryLimitKb } : {}),
       })),
     };
 
-    const submitRes = await fetch(
+    const submitRes = await fetchWithRetry(
       `${baseUrl}/submissions/batch?base64_encoded=true`,
       {
         method: 'POST',
@@ -360,23 +453,15 @@ export default async function handler(req: ReqLike, res: ResLike) {
 
     if (!submitRes.ok) {
       const errText = await submitRes.text();
-      if (isQuotaStatus(submitRes.status, errText)) {
-        return res.status(429).json({
-          error:
-            'Execution quota is used up on Judge0. Wait for quota reset or check your API key.',
-          quotaExhausted: true,
-        });
-      }
-      return res.status(502).json({
-        error: `Judge0 submission failed (${submitRes.status}): ${errText.slice(0, 400)}`,
-      });
+      return sendTransientFailure(res, submitRes.status, errText, 'submission');
     }
 
     const tokenObjs = (await submitRes.json()) as Array<{ token?: string }>;
     const tokens = tokenObjs.map((t) => t.token).filter((t): t is string => Boolean(t));
     if (tokens.length !== cases.length) {
-      return res.status(502).json({
-        error: 'Judge0 did not return tokens for all submitted test cases.',
+      return res.status(503).json({
+        error: 'The code execution service returned an incomplete batch response. Try again.',
+        serviceUnavailable: true,
       });
     }
 
@@ -385,23 +470,14 @@ export default async function handler(req: ReqLike, res: ResLike) {
     let latestSubs: Judge0SubmissionResponse[] = [];
 
     while (Date.now() < deadline) {
-      const pollRes = await fetch(
+      const pollRes = await fetchWithRetry(
         `${baseUrl}/submissions/batch?tokens=${encodeURIComponent(tokens.join(','))}&base64_encoded=true&fields=token,stdout,stderr,compile_output,message,time,memory,status`,
         { method: 'GET', headers }
       );
 
       if (!pollRes.ok) {
         const errText = await pollRes.text();
-        if (isQuotaStatus(pollRes.status, errText)) {
-          return res.status(429).json({
-            error:
-              'Execution quota is used up while waiting for Judge0 results.',
-            quotaExhausted: true,
-          });
-        }
-        return res.status(502).json({
-          error: `Judge0 poll failed (${pollRes.status}): ${errText.slice(0, 400)}`,
-        });
+        return sendTransientFailure(res, pollRes.status, errText, 'polling');
       }
 
       const pollData = (await pollRes.json()) as {
@@ -425,7 +501,8 @@ export default async function handler(req: ReqLike, res: ResLike) {
       latestSubs.some((s) => (s.status?.id ?? 0) <= 2)
     ) {
       return res.status(504).json({
-        error: 'Judge0 execution timed out while waiting in queue.',
+        error: 'The code execution service timed out while running your tests. Please try again.',
+        serviceUnavailable: true,
       });
     }
 
@@ -436,13 +513,17 @@ export default async function handler(req: ReqLike, res: ResLike) {
 
     const results: Judge0CaseResult[] = cases.map((c, idx) => {
       const sub = tokenToSub.get(tokens[idx]) ?? latestSubs[idx] ?? {};
-      return mapJudge0SubmissionToResult(c.id, sub, memoryLimitKb);
+      return mapJudge0SubmissionToResult(c.id, sub, enforcedMemoryLimitKb);
     });
 
     return res.status(200).json({ results, languageId });
   } catch (err) {
-    return res.status(500).json({
-      error: err instanceof Error ? err.message : 'Unexpected Judge0 error',
+    return res.status(503).json({
+      error:
+        err instanceof Error
+          ? `Could not reach the code execution service (${err.message}). Your code was not judged.`
+          : 'Unexpected code execution service error.',
+      serviceUnavailable: true,
     });
   }
 }

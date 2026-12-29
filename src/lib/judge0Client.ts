@@ -2,13 +2,23 @@ import type { RunResult } from './pyodideRunner.ts';
 import type { SupportedLanguage } from './types.ts';
 
 export const DEFAULT_MAX_SESSION_RUNS = 60;
+export const SHRINK_RESERVE_RUNS = 20;
 const MAX_BATCH_SIZE = 20;
+const CLIENT_RETRY_STATUSES = new Set([429, 502, 503]);
 
 export class Judge0QuotaError extends Error {
   public readonly quotaExhausted: boolean = true;
   constructor(message: string) {
     super(message);
     this.name = 'Judge0QuotaError';
+  }
+}
+
+export class Judge0ServiceError extends Error {
+  public readonly serviceUnavailable: boolean = true;
+  constructor(message: string) {
+    super(message);
+    this.name = 'Judge0ServiceError';
   }
 }
 
@@ -21,6 +31,7 @@ interface Judge0ApiCaseResult {
   compileError: boolean;
   timedOut: boolean;
   memoryLimitExceeded: boolean;
+  memoryApproximate?: boolean;
   durationMs: number;
   memoryKb: number | null;
   statusId: number;
@@ -52,6 +63,26 @@ function cancelledRunResult(): RunResult {
   };
 }
 
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export interface BatchRunOptions {
+  /** Number of server runs to keep reserved (e.g. for shrinking) rather than spending on initial batches. */
+  reserveRuns?: number;
+}
+
 export class Judge0SessionRunner {
   private maxRuns: number;
   private runsUsed = 0;
@@ -78,6 +109,19 @@ export class Judge0SessionRunner {
     };
   }
 
+  /**
+   * Number of test cases an initial suite can run while reserving enough runs for shrinking.
+   */
+  public getAvailableSuiteCases(
+    judge0ProgramCount: number,
+    reserveForShrink = SHRINK_RESERVE_RUNS
+  ): number {
+    if (judge0ProgramCount <= 0) return Number.MAX_SAFE_INTEGER;
+    const remaining = Math.max(0, this.maxRuns - this.runsUsed);
+    const usable = Math.max(0, remaining - Math.max(0, reserveForShrink));
+    return Math.floor(usable / judge0ProgramCount);
+  }
+
   public resetSession(maxRuns = DEFAULT_MAX_SESSION_RUNS): void {
     this.maxRuns = Math.max(1, maxRuns);
     this.runsUsed = 0;
@@ -95,16 +139,22 @@ export class Judge0SessionRunner {
     return `${language}::${timeLimitSec}::${code}::${stdin}`;
   }
 
-  private ensureQuotaFor(count: number): void {
+  private ensureQuotaFor(count: number, reserveRuns = 0): void {
     if (this.apiQuotaExhausted) {
       throw new Judge0QuotaError(
-        'Judge0 execution quota is exhausted for now. Wait for your Judge0 quota to reset or reset later.'
+        'The code execution service quota is exhausted for now. Wait for reset and try again.'
       );
     }
     const remaining = this.maxRuns - this.runsUsed;
-    if (count > remaining) {
+    const spendable = Math.max(0, remaining - Math.max(0, reserveRuns));
+    if (count > spendable) {
+      if (reserveRuns > 0 && count <= remaining) {
+        throw new Judge0QuotaError(
+          `Not enough run budget remaining without using the ${reserveRuns}-run shrink reserve (${remaining}/${this.maxRuns} left). Reset the run budget to start fresh.`
+        );
+      }
       throw new Judge0QuotaError(
-        `Session execution limit reached (${this.runsUsed}/${this.maxRuns} server runs used). Reset the session to start a new run budget.`
+        `Session execution limit reached (${this.runsUsed}/${this.maxRuns} server runs used). Reset the run budget to continue.`
       );
     }
   }
@@ -113,35 +163,62 @@ export class Judge0SessionRunner {
     payload: unknown,
     signal?: AbortSignal
   ): Promise<{ results: Judge0ApiCaseResult[] }> {
-    const res = await fetch('/api/judge0', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal,
-    });
+    const maxClientRetries = 2;
 
-    const data = (await res.json().catch(() => ({}))) as {
-      error?: string;
-      quotaExhausted?: boolean;
-      results?: Judge0ApiCaseResult[];
-    };
+    for (let attempt = 0; attempt <= maxClientRetries; attempt++) {
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
 
-    if (!res.ok) {
+      const res = await fetch('/api/judge0', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+      });
+
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        quotaExhausted?: boolean;
+        serviceUnavailable?: boolean;
+        results?: Judge0ApiCaseResult[];
+      };
+
+      if (res.ok) {
+        if (!Array.isArray(data.results)) {
+          throw new Judge0ServiceError(
+            'The execution service returned an unexpected response. Your code was not judged.'
+          );
+        }
+        return { results: data.results };
+      }
+
+      if (CLIENT_RETRY_STATUSES.has(res.status) && attempt < maxClientRetries) {
+        await abortableSleep(500 * Math.pow(2, attempt), signal);
+        continue;
+      }
+
       if (res.status === 429 || data.quotaExhausted) {
         this.apiQuotaExhausted = true;
         throw new Judge0QuotaError(
           data.error ||
-            'Execution quota is used up on Judge0. Wait for quota reset or check your API plan.'
+            'The execution service quota is used up. Wait briefly and try again.'
         );
       }
-      throw new Error(data.error || `Server execution error (${res.status}).`);
+
+      if (res.status >= 500 || data.serviceUnavailable) {
+        throw new Judge0ServiceError(
+          data.error ||
+            'The code execution service is temporarily unavailable. Your code was not judged — please try again.'
+        );
+      }
+
+      throw new Error(data.error || `Server execution request error (${res.status}).`);
     }
 
-    if (!Array.isArray(data.results)) {
-      throw new Error('Server returned invalid execution payload.');
-    }
-
-    return { results: data.results };
+    throw new Judge0ServiceError(
+      'The code execution service did not respond after retries. Your code was not judged.'
+    );
   }
 
   public async compile(
@@ -156,7 +233,7 @@ export class Judge0SessionRunner {
     const cached = this.compileCache.get(key);
     if (cached) return cached;
 
-    this.ensureQuotaFor(1);
+    this.ensureQuotaFor(1, 0);
 
     try {
       const { results } = await this.postJudge0(
@@ -189,7 +266,8 @@ export class Judge0SessionRunner {
     code: string,
     stdins: string[],
     timeLimitSec: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options: BatchRunOptions = {}
   ): Promise<RunResult[]> {
     if (signal?.aborted) {
       return stdins.map(() => cancelledRunResult());
@@ -211,7 +289,7 @@ export class Judge0SessionRunner {
     }
 
     if (uncached.length > 0) {
-      this.ensureQuotaFor(uncached.length);
+      this.ensureQuotaFor(uncached.length, options.reserveRuns ?? 0);
 
       for (let start = 0; start < uncached.length; start += MAX_BATCH_SIZE) {
         if (signal?.aborted) {
@@ -238,7 +316,7 @@ export class Judge0SessionRunner {
               : {
                   stdout: '',
                   stderr: '',
-                  error: 'Missing execution result from Judge0.',
+                  error: 'Missing execution result from execution service.',
                   timedOut: false,
                   durationMs: 0,
                 };

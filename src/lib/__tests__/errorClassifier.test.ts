@@ -12,8 +12,12 @@ describe('evidence-based classifyErrorCategory', () => {
       'memory_limit'
     );
     expect(
-      classifyErrorCategory({ measuredPeakKb: 300_000, memoryLimitKb: 262_144 }).category
+      classifyErrorCategory({ measuredPeakKb: 600_000, memoryLimitKb: 524_288 }).category
     ).toBe('memory_limit');
+    // Limits below 512 MB are not strictly enforced by the runner
+    expect(
+      classifyErrorCategory({ measuredPeakKb: 300_000, memoryLimitKb: 262_144 }).category
+    ).toBe('uncertain');
   });
 
   it('separates out_of_bounds from bare segmentation faults (runtime_error)', () => {
