@@ -3,6 +3,7 @@ import { extractMethodSignature } from '../codeStyle.ts';
 import {
   convertExampleInputForDriver,
   convertExampleOutputForDriver,
+  evaluateStudentExamples,
   resolveBruteForceCode,
   verifyPlanExamples,
 } from '../fullQuestion.ts';
@@ -206,5 +207,80 @@ describe('4B full-question trust rules', () => {
     const res = await generateMaxStressCases(runner, DEMO_MAX_PAIR_SUM_PLAN, 501, 1);
     expect(res.cases).toHaveLength(1);
     expect(res.cases[0].kind).toBe('stress');
+    expect(res.skippedReason).toBeNull();
+  });
+
+  it('4B Fix 1: evaluates every question example and labels failures as "fails Example N"', async () => {
+    const results = await evaluateStudentExamples(
+      [
+        { input: '3\n1 2 3', expectedOutput: '5' },
+        { input: '1\n7', expectedOutput: '7' },
+        { input: '2\n-1 -2', expectedOutput: '-3' },
+      ],
+      [
+        { stdout: '5\n', stderr: '', error: null, timedOut: false, durationMs: 4 },
+        { stdout: '', stderr: 'IndexError: list index out of range', error: 'IndexError', timedOut: false, durationMs: 3 },
+        { stdout: '', stderr: '', error: null, timedOut: false, durationMs: 2 },
+      ],
+      'codeforces',
+      null
+    );
+
+    expect(results).toHaveLength(3);
+    expect(results[0].kind).toBe('pass');
+    expect(results[1].kind).toBe('student_fail');
+    expect(results[1].failLabel).toBe('fails Example 2');
+    expect(results[1].message).toContain('fails Example 2');
+    expect(results[2].kind).toBe('student_fail');
+    expect(results[2].failLabel).toBe('fails Example 3');
+  });
+
+  it('4B Fix 2: reports a skipped reason if max-size stress case cannot be validated', async () => {
+    const failingValidator: PythonExecRunner = {
+      run: async (code) => {
+        if (code.includes('generate(')) {
+          return {
+            stdout: '200000\n1 2',
+            stderr: '',
+            error: null,
+            timedOut: false,
+            durationMs: 2,
+          };
+        }
+        return {
+          stdout: JSON.stringify({ valid: false, reason: 'array length mismatch' }),
+          stderr: '',
+          error: null,
+          timedOut: false,
+          durationMs: 2,
+        };
+      },
+    };
+    const res = await generateMaxStressCases(failingValidator, DEMO_MAX_PAIR_SUM_PLAN, 501, 1);
+    expect(res.cases).toHaveLength(0);
+    expect(res.skippedReason).toContain('was skipped');
+    expect(res.skippedReason).toContain('array length mismatch');
+  });
+
+  it('4B Fix 4: returns explicit reason when brute-force reference cannot be prepared', () => {
+    const sig = extractMethodSignature(
+      'class Solution:\n    def twoSum(self, nums: List[int], target: int) -> List[int]:\n        pass',
+      'python'
+    )!;
+    const wrongStyle = resolveBruteForceCode(
+      'import sys\ndata = sys.stdin.read().split()\nprint(data)',
+      'leetcode',
+      sig
+    );
+    expect(wrongStyle.ok).toBe(false);
+    expect(wrongStyle.error).toContain('reads stdin instead of defining a LeetCode method');
+
+    const bfClassForCf = resolveBruteForceCode(
+      'class Solution:\n    def solve(self, nums):\n        return 0',
+      'codeforces',
+      null
+    );
+    expect(bfClassForCf.ok).toBe(false);
+    expect(bfClassForCf.error).toContain('LeetCode class/function instead of reading standard input');
   });
 });

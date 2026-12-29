@@ -10,7 +10,6 @@ import {
   Zap,
   Shrink,
   Lightbulb,
-  Cpu,
   RotateCcw,
   ArrowRight,
   ArrowLeft,
@@ -47,16 +46,28 @@ import {
   EMPTY_OUTPUT_MESSAGE,
   type OutputCheckerFn,
   classifyComparisonResult,
-  evaluateCaseWithReference,
 } from './lib/testRunner';
+import {
+  type TimingPoint,
+  type TimingSample,
+  aggregateMedianTimings,
+  buildDoublingBenchmarkSizes,
+  computeOutputDiff,
+  computeUnifiedTleAnalysis,
+} from './lib/complexity';
 import {
   generateMaxStressCases,
   generateValidatedSuite,
   requestTestPlan,
   runCheckerInWorker,
+  runGeneratorInWorker,
   runValidatorInWorker,
 } from './lib/testPlanner';
-import { resolveBruteForceCode, verifyPlanExamples } from './lib/fullQuestion';
+import {
+  evaluateStudentExamples,
+  resolveBruteForceCode,
+  verifyPlanExamples,
+} from './lib/fullQuestion';
 import { extractQuestionDetails } from './lib/questionExtractor';
 import {
   BUGGY_EXAMPLE_STATE,
@@ -90,6 +101,7 @@ const INITIAL_INPUT_STATE: ProblemInputState = {
   questionExtracted: false,
   questionConfirmed: false,
   ambiguities: [],
+  ambiguitiesResolved: true,
   examplesDetected: false,
   methodSignature: null,
   signatureConfirmed: false,
@@ -99,9 +111,9 @@ const INITIAL_INPUT_STATE: ProblemInputState = {
 interface TestTile {
   id: string;
   label: string;
-  kind: 'edge' | 'random' | 'stress';
+  kind: 'example' | 'edge' | 'random' | 'stress';
   stdin: string;
-  status: 'pending' | 'running' | 'pass' | 'fail' | 'empty_output';
+  status: 'pending' | 'running' | 'pass' | 'fail' | 'empty_output' | 'skipped';
 }
 
 interface AutopsyState {
@@ -110,6 +122,7 @@ interface AutopsyState {
   refResult: RunResult;
   category: ErrorCategory;
   categoryReason: string;
+  failedExampleNumber?: number;
   unverifiedReference?: boolean;
   maxStressOnly?: boolean;
 }
@@ -118,6 +131,17 @@ interface ReferenceProblemState {
   message: string;
   stdin: string;
   refResult: RunResult;
+}
+
+interface SubmissionVerdictState {
+  headline: string;
+  isPass: boolean;
+  passedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  totalCount: number;
+  failedExampleNumber?: number;
+  unverifiedReference?: boolean;
 }
 
 const STEPS: Array<{ id: WorkflowStep; num: string; label: string }> = [
@@ -318,6 +342,10 @@ export function App() {
   const [isShrinking, setIsShrinking] = useState(false);
   const [autopsy, setAutopsy] = useState<AutopsyState | null>(null);
   const [referenceProblem, setReferenceProblem] = useState<ReferenceProblemState | null>(null);
+  const [submissionVerdict, setSubmissionVerdict] = useState<SubmissionVerdictState | null>(null);
+  const [timingSamples, setTimingSamples] = useState<TimingSample[]>([]);
+  const [benchmarkNote, setBenchmarkNote] = useState<string | null>(null);
+  const [maxStressResult, setMaxStressResult] = useState<RunResult | null>(null);
   const runAbortRef = useRef<AbortController | null>(null);
 
   const [coachResponses, setCoachResponses] = useState<Partial<Record<CoachMode, CoachResponse>>>({});
@@ -378,6 +406,10 @@ export function App() {
     setShrinkSteps([]);
     setAutopsy(null);
     setReferenceProblem(null);
+    setSubmissionVerdict(null);
+    setTimingSamples([]);
+    setBenchmarkNote(null);
+    setMaxStressResult(null);
     setUserResult(null);
     setRefResult(null);
     setCoachResponses({});
@@ -387,6 +419,51 @@ export function App() {
     setEmptyOutputNotice(null);
     setUnverifiedReference(false);
     setStressNote(null);
+  };
+
+  const runAiComplexityAnalysis = async (
+    stateSnapshot: ProblemInputState,
+    measuredTimings: TimingPoint[],
+    autopsySnapshot: AutopsyState | null,
+    signal?: AbortSignal
+  ) => {
+    setCoachLoading('analysis');
+    setCoachError(null);
+    try {
+      const res = await requestCoach(
+        {
+          mode: 'analysis',
+          problemStatement:
+            stateSnapshot.mode === 'full_question'
+              ? stateSnapshot.questionText
+              : `Output format: ${stateSnapshot.outputFormat}`,
+          constraints: stateSnapshot.inputFormatAndConstraints,
+          timeLimitSec: stateSnapshot.timeLimitSec,
+          studentCode: stateSnapshot.studentCode,
+          smallestFailingCase: autopsySnapshot
+            ? {
+                stdin: autopsySnapshot.smallestStdin,
+                expectedOutput: autopsySnapshot.refResult.stdout,
+                actualOutput: autopsySnapshot.userResult.stdout,
+                error: autopsySnapshot.userResult.error,
+              }
+            : undefined,
+          measuredTimings: measuredTimings.map((t) => ({ n: t.n, durationMs: t.durationMs })),
+        },
+        signal
+      );
+      if (!signal?.aborted) {
+        setCoachResponses((prev) => ({ ...prev, analysis: res }));
+      }
+    } catch (err) {
+      if (!signal?.aborted) {
+        setCoachError(err instanceof Error ? err.message : 'Failed to analyze complexity.');
+      }
+    } finally {
+      if (!signal?.aborted) {
+        setCoachLoading(null);
+      }
+    }
   };
 
   const handleExtractQuestion = async (stateSnapshot = inputState): Promise<boolean> => {
@@ -410,6 +487,7 @@ export function App() {
           timeLimitSec: extracted.timeLimitSec,
           examples: extracted.examples,
           ambiguities: extracted.ambiguities,
+          ambiguitiesResolved: extracted.ambiguities.length === 0,
           examplesDetected: extracted.examplesDetected,
           methodSignature: shouldAdoptSig
             ? extracted.suggestedSignature
@@ -439,7 +517,16 @@ export function App() {
 
     const prepared = resolveExecutablePrograms(stateToRun);
     if (!prepared.ok) {
-      setRunnerNotice(prepared.error ?? 'Execution is not supported for this configuration yet.');
+      const msg = prepared.error ?? 'Execution is not supported for this configuration yet.';
+      setRunnerNotice(msg);
+      setSubmissionVerdict({
+        headline: msg,
+        isPass: false,
+        passedCount: 0,
+        failedCount: 0,
+        skippedCount: 0,
+        totalCount: 0,
+      });
       return;
     }
 
@@ -479,10 +566,17 @@ export function App() {
         plan = await fetchPlan();
       } catch (err) {
         if (!signal.aborted) {
-          setRunnerNotice(
-            `No valid input generator could be created (${err instanceof Error ? err.message : 'Planner failed'}). Never testing with a guessed format.`
-          );
+          const msg = `No valid input generator could be created (${err instanceof Error ? err.message : 'Planner failed'}). Never testing with a guessed format.`;
+          setRunnerNotice(msg);
           setProgressText('Stopped: no valid generator.');
+          setSubmissionVerdict({
+            headline: msg,
+            isPass: false,
+            passedCount: 0,
+            failedCount: 0,
+            skippedCount: 0,
+            totalCount: 0,
+          });
         }
         setIsPlanning(false);
         setIsRunning(false);
@@ -504,25 +598,57 @@ export function App() {
       ]
         .filter(Boolean)
         .join(' ');
-      setRunnerNotice(
+      const msg =
         reasons ||
-          'No valid generator and validator exist for this input format. Clarify the input format and constraints in Step 1.'
-      );
+        'No valid generator and validator exist for this input format. Clarify the input format and constraints in Step 1.';
+      setRunnerNotice(msg);
       setProgressText('Stopped: generator unavailable or ambiguous.');
+      setSubmissionVerdict({
+        headline: msg,
+        isPass: false,
+        passedCount: 0,
+        failedCount: 0,
+        skippedCount: 0,
+        totalCount: 0,
+      });
       setIsRunning(false);
       return;
     }
 
     let finalRefCode = prepared.refExecCode;
     let isUnverifiedRef = false;
+    let convertedExamples: Array<{ input: string; expectedOutput: string }> = [];
 
     if (stateToRun.mode === 'full_question') {
+      const failBruteForcePrep = (reason: string) => {
+        setRunnerNotice(reason);
+        setReferenceProblem({
+          message: reason,
+          stdin: stateToRun.examples[0]?.input ?? '(brute-force preparation)',
+          refResult: {
+            stdout: '',
+            stderr: reason,
+            error: reason,
+            timedOut: false,
+            durationMs: 0,
+          },
+        });
+        setSubmissionVerdict({
+          headline: `Reference problem: ${reason}`,
+          isPass: false,
+          passedCount: 0,
+          failedCount: 0,
+          skippedCount: 0,
+          totalCount: 0,
+        });
+        setProgressText('Stopped: brute-force reference could not be prepared.');
+        setIsRunning(false);
+      };
+
       if (!plan.bruteForceCode) {
-        setRunnerNotice(
+        failBruteForcePrep(
           'Test planner did not provide a Python brute-force solution for this question.'
         );
-        setProgressText('Stopped: missing brute-force reference.');
-        setIsRunning(false);
         return;
       }
 
@@ -542,28 +668,23 @@ export function App() {
           return;
         }
         if (!exCheck.ok) {
-          // Trust rule: regenerate once with failure feedback, then stop and explain if still failing.
           setProgressText('Example check failed — regenerating brute force & validator once…');
           setIsPlanning(true);
           try {
             plan = await fetchPlan(exCheck.details);
           } catch (err) {
-            setRunnerNotice(
+            failBruteForcePrep(
               `Example verification failed (${exCheck.details}), and regeneration failed (${err instanceof Error ? err.message : 'error'}).`
             );
-            setProgressText('Stopped: reference failed examples.');
             setIsPlanning(false);
-            setIsRunning(false);
             return;
           } finally {
             setIsPlanning(false);
           }
           if (!plan.supported || !plan.bruteForceCode) {
-            setRunnerNotice(
-              `Example verification failed (${exCheck.details}), and the regenerated plan was incomplete.`
+            failBruteForcePrep(
+              `Example verification failed (${exCheck.details}), and the regenerated plan did not include a valid brute force.`
             );
-            setProgressText('Stopped: reference failed examples.');
-            setIsRunning(false);
             return;
           }
           exCheck = await verifyPlanExamples(
@@ -580,14 +701,13 @@ export function App() {
             return;
           }
           if (!exCheck.ok) {
-            setRunnerNotice(
-              `Reference failed question examples even after regenerating once: ${exCheck.details} Review the extracted examples and constraints.`
+            failBruteForcePrep(
+              `Reference failed question examples even after regenerating once: ${exCheck.details}`
             );
-            setProgressText('Stopped: reference problem on examples.');
-            setIsRunning(false);
             return;
           }
         }
+        convertedExamples = exCheck.convertedExamples;
       } else {
         isUnverifiedRef = true;
       }
@@ -598,9 +718,7 @@ export function App() {
         stateToRun.methodSignature
       );
       if (!bfResolved.ok) {
-        setRunnerNotice(bfResolved.error || 'Could not wrap brute-force reference.');
-        setProgressText('Stopped: brute-force driver error.');
-        setIsRunning(false);
+        failBruteForcePrep(bfResolved.error || 'Could not wrap brute-force reference.');
         return;
       }
       finalRefCode = bfResolved.code;
@@ -630,7 +748,7 @@ export function App() {
           stderr: studentCompile.stderr,
         };
         const cat = classifyErrorCategory(compEv);
-        setAutopsy({
+        const compileAutopsy: AutopsyState = {
           smallestStdin: '(compilation stage — no test input run)',
           userResult: studentCompile,
           refResult: {
@@ -642,8 +760,20 @@ export function App() {
           },
           category: cat.category,
           categoryReason: cat.reason,
+        };
+        setAutopsy(compileAutopsy);
+        setSubmissionVerdict({
+          headline: 'Your code failed to compile (Compile error).',
+          isPass: false,
+          passedCount: 0,
+          failedCount: 1,
+          skippedCount: 0,
+          totalCount: 1,
+          unverifiedReference: isUnverifiedRef,
         });
         setProgressText('Compilation failed. Open Understand to inspect the compiler error.');
+        setStep('understand');
+        void runAiComplexityAnalysis(stateToRun, [], compileAutopsy, signal);
         return;
       }
 
@@ -659,16 +789,27 @@ export function App() {
         return;
       }
       if (refCompile.compileError) {
+        const msg = `Reference problem (compile error): ${refCompile.error || 'Working solution failed to compile.'}`;
         setReferenceProblem({
-          message: `Reference problem (compile error): ${refCompile.error || 'Working solution failed to compile.'}`,
+          message: msg,
           stdin: '(compilation stage)',
           refResult: refCompile,
         });
+        setRunnerNotice(msg);
+        setSubmissionVerdict({
+          headline: `${msg} Your code was not blamed.`,
+          isPass: false,
+          passedCount: 0,
+          failedCount: 0,
+          skippedCount: 0,
+          totalCount: 0,
+        });
         setProgressText('Stopped: working solution failed to compile (reference problem).');
+        setStep('understand');
         return;
       }
 
-      // 3. Generate & validate tests inside Pyodide
+      // 3. Build unified suite: question examples FIRST, then generated edge & random cases
       setProgressText('Generating and validating test inputs…');
       const suiteResult = await generateValidatedSuite(
         pyodideRunner,
@@ -681,72 +822,145 @@ export function App() {
         setProgressText('Stopped.');
         return;
       }
-      if (suiteResult.error || suiteResult.cases.length === 0) {
-        setRunnerNotice(
+      if (convertedExamples.length === 0 && (suiteResult.error || suiteResult.cases.length === 0)) {
+        const msg =
           suiteResult.error ||
-            'No generated input passed the validator. Adjust your input format and try again.'
-        );
+          'No generated input passed the validator. Adjust your input format and try again.';
+        setRunnerNotice(msg);
+        setSubmissionVerdict({
+          headline: msg,
+          isPass: false,
+          passedCount: 0,
+          failedCount: 0,
+          skippedCount: 0,
+          totalCount: 0,
+        });
         setProgressText('Stopped: no valid test inputs.');
         return;
       }
 
-      let suite = suiteResult.cases;
-      const judge0Sides =
-        (prepared.studentLang !== 'python' ? 1 : 0) +
-        (prepared.refLang !== 'python' ? 1 : 0);
+      // Generate max-size stress case for BOTH correct_code and full_question modes
+      let stressSkippedReason: string | null = null;
+      let stressCase: { id: string; label: string; stdin: string } | null = null;
+      const stressRes = await generateMaxStressCases(pyodideRunner, plan, 501, 1, signal);
+      if (signal.aborted || stressRes.cancelled) {
+        setProgressText('Stopped.');
+        return;
+      }
+      if (stressRes.cases.length > 0) {
+        stressCase = stressRes.cases[0];
+      } else if (stressRes.skippedReason) {
+        stressSkippedReason = stressRes.skippedReason;
+      }
 
-      if (judge0Sides > 0) {
-        const availableCases = judge0Runner.getAvailableSuiteCases(
-          judge0Sides,
-          SHRINK_RESERVE_RUNS
-        );
-        if (availableCases <= 0) {
-          const qs = judge0Runner.getQuotaStatus();
+      // Judge0 budget allocation: prioritize all question examples + reserve shrink & max-stress runs
+      const studentNeedsJudge0 = prepared.studentLang !== 'python';
+      const refNeedsJudge0 = prepared.refLang !== 'python';
+      let generatedCases = suiteResult.cases;
+      let keptExamples = convertedExamples;
+
+      if (studentNeedsJudge0 || refNeedsJudge0) {
+        const qs = judge0Runner.getQuotaStatus();
+        const spendableForSuite = Math.max(0, qs.remaining - SHRINK_RESERVE_RUNS);
+        const exampleUnitCost = studentNeedsJudge0 ? 1 : 0;
+        const generatedUnitCost = (studentNeedsJudge0 ? 1 : 0) + (refNeedsJudge0 ? 1 : 0);
+
+        if (qs.remaining <= 0) {
+          setRunnerNotice(
+            `Execution budget used up (${qs.used}/${qs.limit}). Reset the run budget to start testing.`
+          );
+          setProgressText('Stopped: execution budget low.');
+          return;
+        }
+
+        const totalExamplesCost = keptExamples.length * exampleUnitCost;
+        if (totalExamplesCost > spendableForSuite && spendableForSuite === 0 && qs.remaining < SHRINK_RESERVE_RUNS) {
           setRunnerNotice(
             `Not enough server runs left (${qs.remaining}/${qs.limit} left, ${SHRINK_RESERVE_RUNS} reserved for shrinking). Reset the run budget to start testing.`
           );
           setProgressText('Stopped: execution budget low.');
           return;
         }
-        if (suite.length > availableCases) {
-          suite = suite.slice(0, availableCases);
+
+        const maxExamplesByBudget =
+          exampleUnitCost > 0
+            ? Math.max(0, Math.floor(Math.max(spendableForSuite, 1) / exampleUnitCost))
+            : keptExamples.length;
+        if (keptExamples.length > maxExamplesByBudget) {
+          keptExamples = keptExamples.slice(0, maxExamplesByBudget);
+        }
+
+        const remainingAfterExamples = Math.max(
+          0,
+          spendableForSuite - keptExamples.length * exampleUnitCost - (stressCase && studentNeedsJudge0 ? 1 : 0)
+        );
+        const maxGenByBudget =
+          generatedUnitCost > 0
+            ? Math.floor(remainingAfterExamples / generatedUnitCost)
+            : generatedCases.length;
+
+        if (maxGenByBudget <= 0 && keptExamples.length === 0) {
           setRunnerNotice(
-            `Running ${suite.length} of ${suiteResult.cases.length} tests to keep ${SHRINK_RESERVE_RUNS} server runs reserved for shrinking.`
+            `Not enough server runs left (${qs.remaining}/${qs.limit} left, ${SHRINK_RESERVE_RUNS} reserved for shrinking). Reset the run budget to start testing.`
+          );
+          setProgressText('Stopped: execution budget low.');
+          return;
+        }
+
+        if (generatedCases.length > maxGenByBudget) {
+          generatedCases = generatedCases.slice(0, Math.max(0, maxGenByBudget));
+          setRunnerNotice(
+            `Running ${keptExamples.length} example(s) and ${generatedCases.length} of ${suiteResult.cases.length} generated tests to keep ${SHRINK_RESERVE_RUNS} server runs reserved for shrinking.`
           );
         }
       }
 
-      setCustomTestInput(suite[0].stdin);
-      const initialTiles: TestTile[] = suite.map((t) => ({
+      const exampleTiles: TestTile[] = keptExamples.map((ex, idx) => ({
+        id: `example-${idx + 1}`,
+        label: `Example ${idx + 1}`,
+        kind: 'example',
+        stdin: ex.input,
+        status: 'pending',
+      }));
+      const generatedTiles: TestTile[] = generatedCases.map((t) => ({
         id: t.id,
         label: t.label,
-        kind: t.kind,
+        kind: t.kind === 'stress' ? 'stress' : t.kind,
         stdin: t.stdin,
         status: 'pending',
       }));
+      const initialTiles: TestTile[] = [...exampleTiles, ...generatedTiles];
       setTestTiles(initialTiles);
+      if (initialTiles.length > 0) {
+        setCustomTestInput(initialTiles[0].stdin);
+      }
 
       const checkerFn: OutputCheckerFn | undefined = plan.checkerCode
         ? async (stdin, sOut, rOut, sig) =>
             runCheckerInWorker(pyodideRunner, plan.checkerCode!, stdin, sOut, rOut, sig)
         : undefined;
 
-      // 4. Execute suite (batch for Judge0 languages, sequential with live UI for Pyodide)
-      const useBatchMode =
-        prepared.studentLang !== 'python' || prepared.refLang !== 'python';
+      // 4. Execute ALL examples + ALL generated tests (do NOT stop on first failure!)
+      const allStudentStdins = [
+        ...keptExamples.map((ex) => ex.input),
+        ...generatedCases.map((g) => g.stdin),
+      ];
+      const genStdins = generatedCases.map((g) => g.stdin);
 
-      let studentResults: RunResult[];
-      let refResults: RunResult[];
+      const useBatchMode = studentNeedsJudge0 || refNeedsJudge0;
+      const limitMs = Math.max(250, Math.round(stateToRun.timeLimitSec * 1000));
+
+      let allStudentResults: RunResult[] = [];
+      let genRefResults: RunResult[] = [];
 
       if (useBatchMode) {
-        setProgressText(`Running ${suite.length} tests in batch…`);
+        setProgressText(`Running all ${allStudentStdins.length} tests in batch…`);
         setTestTiles((prev) => prev.map((t) => ({ ...t, status: 'running' })));
-        const stdins = suite.map((s) => s.stdin);
-        const reserveForRef = prepared.refLang !== 'python' ? suite.length : 0;
-        studentResults = await runBatchProgram(
+        const reserveForRef = refNeedsJudge0 ? genStdins.length : 0;
+        allStudentResults = await runBatchProgram(
           prepared.studentLang,
           prepared.studentExecCode,
-          stdins,
+          allStudentStdins,
           stateToRun.timeLimitSec,
           signal,
           { reserveRuns: SHRINK_RESERVE_RUNS + reserveForRef }
@@ -756,166 +970,335 @@ export function App() {
           setProgressText('Stopped.');
           return;
         }
-        refResults = await runBatchProgram(
-          prepared.refLang,
-          finalRefCode,
-          stdins,
-          stateToRun.timeLimitSec,
-          signal,
-          { reserveRuns: SHRINK_RESERVE_RUNS }
-        );
-        refreshQuota();
-        if (signal.aborted) {
-          setProgressText('Stopped.');
-          return;
+        if (genStdins.length > 0) {
+          genRefResults = await runBatchProgram(
+            prepared.refLang,
+            finalRefCode,
+            genStdins,
+            stateToRun.timeLimitSec,
+            signal,
+            { reserveRuns: SHRINK_RESERVE_RUNS }
+          );
+          refreshQuota();
+          if (signal.aborted) {
+            setProgressText('Stopped.');
+            return;
+          }
         }
       } else {
-        studentResults = [];
-        refResults = [];
+        for (let idx = 0; idx < allStudentStdins.length; idx++) {
+          if (signal.aborted) break;
+          setProgressText(
+            `Testing ${idx + 1} of ${allStudentStdins.length} (${initialTiles[idx].label})`
+          );
+          setTestTiles((prev) =>
+            prev.map((t, k) => (k === idx ? { ...t, status: 'running' } : t))
+          );
+          const uRes = await pyodideRunner.run(
+            prepared.studentExecCode,
+            allStudentStdins[idx],
+            limitMs,
+            signal
+          );
+          if (signal.aborted || uRes.cancelled) break;
+          allStudentResults.push(uRes);
+          if (idx >= keptExamples.length) {
+            const rRes = await pyodideRunner.run(
+              finalRefCode,
+              allStudentStdins[idx],
+              limitMs,
+              signal
+            );
+            if (signal.aborted || rRes.cancelled) break;
+            genRefResults.push(rRes);
+          }
+        }
       }
 
+      if (signal.aborted) {
+        setProgressText('Stopped.');
+        return;
+      }
+
+      // 5. Evaluate EVERY example FIRST ("fails Example N", never reports pass if an example fails)
+      const exStudentResults = allStudentResults.slice(0, keptExamples.length);
+      const genStudentResults = allStudentResults.slice(keptExamples.length);
+
+      const exampleEvals = await evaluateStudentExamples(
+        keptExamples,
+        exStudentResults,
+        stateToRun.studentStyle,
+        stateToRun.methodSignature,
+        checkerFn,
+        signal
+      );
+      if (signal.aborted) {
+        setProgressText('Stopped.');
+        return;
+      }
+
+      let passedCount = 0;
+      let failedCount = 0;
+      let skippedCount = 0;
       let ordinaryPassedCount = 0;
-      let stoppedOnSmallSuite = false;
+      let failedOnOrdinaryInput = false;
 
-      for (let i = 0; i < suite.length; i++) {
-        if (signal.aborted) break;
-        const tc = suite[i];
+      let firstExampleFailure: (typeof exampleEvals)[number] | null = null;
+      let firstEmptyOutput: { stdin: string; message: string; exampleNum?: number } | null = null;
 
-        let cmp;
-        if (useBatchMode) {
-          const uRes = studentResults[i];
-          const rRes = refResults[i];
-          cmp = classifyComparisonResult(uRes, rRes);
-          if (
-            checkerFn &&
-            (cmp.kind === 'student_fail' || cmp.kind === 'pass') &&
-            !uRes.error &&
-            !uRes.timedOut &&
-            uRes.stdout.trim() !== '' &&
-            rRes.stdout.trim() !== ''
-          ) {
-            const checked = await checkerFn(tc.stdin, uRes.stdout, rRes.stdout, signal);
-            if (!checked.error) {
-              cmp = checked.ok
-                ? { kind: 'pass', uRes, rRes, message: null }
-                : {
-                    kind: 'student_fail',
-                    uRes,
-                    rRes,
-                    message: checked.reason || 'Output failed custom multi-answer check.',
-                  };
-            }
+      for (let i = 0; i < exampleEvals.length; i++) {
+        const ev = exampleEvals[i];
+        const tileIdx = i;
+        if (ev.kind === 'pass') {
+          passedCount++;
+          ordinaryPassedCount++;
+          setTestTiles((prev) =>
+            prev.map((t, k) => (k === tileIdx ? { ...t, status: 'pass' } : t))
+          );
+        } else if (ev.kind === 'empty_output') {
+          failedCount++;
+          if (!firstEmptyOutput) {
+            firstEmptyOutput = {
+              stdin: ev.stdin,
+              message: ev.message || EMPTY_OUTPUT_MESSAGE,
+              exampleNum: ev.exampleNumber,
+            };
           }
-        } else {
-          setProgressText(`Testing ${i + 1} of ${suite.length} (${tc.label})`);
+          if (!firstExampleFailure) firstExampleFailure = ev;
           setTestTiles((prev) =>
-            prev.map((t, idx) => (idx === i ? { ...t, status: 'running' } : t))
+            prev.map((t, k) => (k === tileIdx ? { ...t, status: 'empty_output' } : t))
           );
-          cmp = await evaluateCaseWithReference(
-            (c, input, limitMs, sig) => pyodideRunner.run(c, input, limitMs, sig),
-            prepared.studentExecCode,
-            finalRefCode,
-            tc.stdin,
-            Math.max(250, Math.round(stateToRun.timeLimitSec * 1000)),
-            signal,
-            checkerFn
+        } else if (ev.kind === 'student_fail') {
+          failedCount++;
+          failedOnOrdinaryInput = true;
+          if (!firstExampleFailure) firstExampleFailure = ev;
+          setTestTiles((prev) =>
+            prev.map((t, k) => (k === tileIdx ? { ...t, status: 'fail' } : t))
           );
-          studentResults[i] = cmp.uRes;
-          refResults[i] = cmp.rRes;
         }
+      }
 
-        if (signal.aborted || cmp.kind === 'cancelled') {
-          setProgressText('Stopped.');
-          setTestTiles((prev) =>
-            prev.map((t, idx) => (idx === i ? { ...t, status: 'pending' } : t))
-          );
-          break;
-        }
+      // 6. Evaluate ALL generated edge & random cases
+      let firstGeneratedFailure: {
+        tc: (typeof generatedCases)[number];
+        uRes: RunResult;
+        rRes: RunResult;
+      } | null = null;
+      let firstReferenceProblem: {
+        message: string;
+        stdin: string;
+        refResult: RunResult;
+      } | null = null;
 
-        if (cmp.kind === 'empty_output') {
-          stoppedOnSmallSuite = true;
-          setTestTiles((prev) =>
-            prev.map((t, idx) => (idx === i ? { ...t, status: 'empty_output' } : t))
-          );
-          setEmptyOutputNotice(cmp.message ?? EMPTY_OUTPUT_MESSAGE);
-          setCustomTestInput(tc.stdin);
-          setProgressText('Nothing was printed by either solution.');
-          break;
-        }
+      const measuredSamples: TimingSample[] = [];
+      for (let j = 0; j < generatedCases.length; j++) {
+        if (signal.aborted) break;
+        const tc = generatedCases[j];
+        const tileIdx = keptExamples.length + j;
+        const uRes = genStudentResults[j];
+        const rRes = genRefResults[j];
+        if (!uRes || !rRes || uRes.cancelled || rRes.cancelled) continue;
 
-        if (cmp.kind === 'reference_problem') {
-          stoppedOnSmallSuite = true;
-          setTestTiles((prev) =>
-            prev.map((t, idx) => (idx === i ? { ...t, status: 'pending' } : t))
-          );
-          setReferenceProblem({
-            message: cmp.message ?? 'Working solution failed.',
-            stdin: tc.stdin,
-            refResult: cmp.rRes,
-          });
-          setCustomTestInput(tc.stdin);
-          setProgressText('Stopped: issue found in the working solution (reference problem).');
-          break;
+        let cmp = classifyComparisonResult(uRes, rRes);
+        if (
+          checkerFn &&
+          (cmp.kind === 'student_fail' || cmp.kind === 'pass') &&
+          !uRes.error &&
+          !uRes.timedOut &&
+          uRes.stdout.trim() !== '' &&
+          rRes.stdout.trim() !== ''
+        ) {
+          const checked = await checkerFn(tc.stdin, uRes.stdout, rRes.stdout, signal);
+          if (!checked.error && !checked.cancelled) {
+            cmp = checked.ok
+              ? { kind: 'pass', uRes, rRes, message: null }
+              : {
+                  kind: 'student_fail',
+                  uRes,
+                  rRes,
+                  message: checked.reason || 'Output failed custom multi-answer check.',
+                };
+          }
         }
 
         if (cmp.kind === 'pass') {
+          passedCount++;
           if (tc.kind === 'random') ordinaryPassedCount++;
           setTestTiles((prev) =>
-            prev.map((t, idx) => (idx === i ? { ...t, status: 'pass' } : t))
+            prev.map((t, k) => (k === tileIdx ? { ...t, status: 'pass' } : t))
           );
-          if (i === suite.length - 1) {
-            setProgressText(`Passed all ${suite.length} validated tests.`);
+        } else if (cmp.kind === 'empty_output') {
+          failedCount++;
+          if (!firstEmptyOutput) {
+            firstEmptyOutput = {
+              stdin: tc.stdin,
+              message: cmp.message ?? EMPTY_OUTPUT_MESSAGE,
+            };
           }
-          continue;
+          setTestTiles((prev) =>
+            prev.map((t, k) => (k === tileIdx ? { ...t, status: 'empty_output' } : t))
+          );
+        } else if (cmp.kind === 'reference_problem') {
+          if (!firstReferenceProblem) {
+            firstReferenceProblem = {
+              message: cmp.message ?? 'Working solution failed.',
+              stdin: tc.stdin,
+              refResult: rRes,
+            };
+          }
+          setTestTiles((prev) =>
+            prev.map((t, k) => (k === tileIdx ? { ...t, status: 'skipped' } : t))
+          );
+          skippedCount++;
+        } else if (cmp.kind === 'student_fail') {
+          failedCount++;
+          if (tc.kind === 'random') failedOnOrdinaryInput = true;
+          if (!firstGeneratedFailure) {
+            firstGeneratedFailure = { tc, uRes, rRes };
+          }
+          setTestTiles((prev) =>
+            prev.map((t, k) => (k === tileIdx ? { ...t, status: 'fail' } : t))
+          );
         }
+      }
 
-        // cmp.kind === 'student_fail'
-        stoppedOnSmallSuite = true;
-        setTestTiles((prev) =>
-          prev.map((t, idx) => (idx === i ? { ...t, status: 'fail' } : t))
-        );
+      // 7. Max-size time and crash check in BOTH full_question AND correct_code modes
+      let measuredMaxResult: RunResult | null = null;
+      let maxStressFailedAutopsy: AutopsyState | null = null;
 
-        let failedOnOrdinaryInput = tc.kind === 'random';
-        const isCrashOrTimeout =
-          Boolean(cmp.uRes.error) || cmp.uRes.timedOut || Boolean(cmp.uRes.memoryLimitExceeded);
-
-        if (!isCrashOrTimeout && tc.kind === 'edge' && ordinaryPassedCount === 0) {
-          for (let j = 0; j < suite.length; j++) {
-            if (suite[j].kind !== 'random') continue;
-            if (useBatchMode && studentResults[j] && refResults[j]) {
-              const ordCmp = classifyComparisonResult(studentResults[j], refResults[j]);
-              if (ordCmp.kind === 'pass') ordinaryPassedCount++;
-              else if (ordCmp.kind === 'student_fail') {
-                failedOnOrdinaryInput = true;
-                break;
-              }
-            } else if (!useBatchMode) {
-              const ordCmp = await evaluateCaseWithReference(
-                (c, input, limitMs, sig) => pyodideRunner.run(c, input, limitMs, sig),
-                prepared.studentExecCode,
-                finalRefCode,
-                suite[j].stdin,
-                Math.max(250, Math.round(stateToRun.timeLimitSec * 1000)),
-                signal,
-                checkerFn
+      if (stressCase && !signal.aborted) {
+        const canRunStressOnJudge0 =
+          !studentNeedsJudge0 || judge0Runner.getQuotaStatus().remaining >= 1;
+        if (!canRunStressOnJudge0) {
+          stressSkippedReason =
+            'Max-size stress test was skipped: not enough server runs remained in the session budget.';
+        } else {
+          setTestTiles((prev) => [
+            ...prev,
+            {
+              id: stressCase!.id,
+              label: stressCase!.label,
+              kind: 'stress',
+              stdin: stressCase!.stdin,
+              status: 'running',
+            },
+          ]);
+          setProgressText(`Running ${stressCase.label} (time limit & crash check only)…`);
+          try {
+            const uStress = await runSingleProgram(
+              prepared.studentLang,
+              prepared.studentExecCode,
+              stressCase.stdin,
+              stateToRun.timeLimitSec,
+              signal
+            );
+            refreshQuota();
+            if (!signal.aborted && !uStress.cancelled) {
+              measuredMaxResult = uStress;
+              setMaxStressResult(uStress);
+              setStressNote(
+                stateToRun.mode === 'full_question'
+                  ? `Maximum-size test (${stressCase.label}) checked for time limit and crashes only (correctness was not checked here because the reference is a slow brute force).`
+                  : `Maximum-size test (${stressCase.label}) checked your code for time limit and crashes only (working-solution comparison skipped at max constraints).`
               );
-              if (ordCmp.kind === 'pass') ordinaryPassedCount++;
-              else if (ordCmp.kind === 'student_fail') {
-                failedOnOrdinaryInput = true;
-                break;
+              const stressFailed =
+                Boolean(uStress.error) || uStress.timedOut || Boolean(uStress.memoryLimitExceeded);
+              setTestTiles((prev) =>
+                prev.map((t) =>
+                  t.id === stressCase!.id ? { ...t, status: stressFailed ? 'fail' : 'pass' } : t
+                )
+              );
+              if (stressFailed) {
+                failedCount++;
+                const stressCat = classifyErrorCategory({
+                  timedOut: uStress.timedOut,
+                  memoryLimitExceeded: uStress.memoryLimitExceeded,
+                  measuredPeakKb: uStress.memoryKb ?? undefined,
+                  errorText: uStress.error,
+                  stderr: uStress.stderr,
+                });
+                maxStressFailedAutopsy = {
+                  smallestStdin: stressCase.stdin,
+                  userResult: uStress,
+                  refResult: {
+                    stdout: '(Not checked — reference skipped at maximum constraints)',
+                    stderr: '',
+                    error: null,
+                    timedOut: false,
+                    durationMs: 0,
+                  },
+                  category: stressCat.category,
+                  categoryReason: `${stressCat.reason} (Max-size stress check — correctness not checked here.)`,
+                  unverifiedReference: isUnverifiedRef,
+                  maxStressOnly: true,
+                };
+              } else {
+                passedCount++;
               }
-              if (ordinaryPassedCount >= 2) break;
+            }
+          } catch (err) {
+            if (err instanceof Judge0QuotaError || err instanceof Judge0ServiceError) {
+              stressSkippedReason = `Max-size stress test (${stressCase.label}) was skipped: ${err.message}`;
+              setTestTiles((prev) =>
+                prev.map((t) => (t.id === stressCase!.id ? { ...t, status: 'skipped' } : t))
+              );
+            } else {
+              throw err;
             }
           }
         }
+      }
 
+      if (stressSkippedReason) {
+        skippedCount++;
+        setStressNote(stressSkippedReason);
+        setTestTiles((prev) => {
+          if (prev.some((t) => t.id === stressCase?.id)) return prev;
+          return [
+            ...prev,
+            {
+              id: 'stress-max-skipped',
+              label: 'Max stress (skipped)',
+              kind: 'stress',
+              stdin: '',
+              status: 'skipped',
+            },
+          ];
+        });
+      }
+
+      // 8. Shrink ONLY the first failure (staying within Judge0 run budget)
+      let finalAutopsy: AutopsyState | null = null;
+
+      if (firstExampleFailure && firstExampleFailure.kind === 'student_fail') {
+        const exFail = firstExampleFailure;
+        const finalClassified = classifyErrorCategory({
+          compileError: exFail.uRes.compileError,
+          timedOut: exFail.uRes.timedOut,
+          memoryLimitExceeded: exFail.uRes.memoryLimitExceeded,
+          measuredPeakKb: exFail.uRes.memoryKb ?? undefined,
+          errorText: exFail.uRes.error,
+          stderr: exFail.uRes.stderr,
+          failedOnOrdinaryInput: true,
+        });
+        finalAutopsy = {
+          smallestStdin: exFail.stdin,
+          userResult: exFail.uRes,
+          refResult: exFail.rRes,
+          category: finalClassified.category,
+          categoryReason: `Your code fails Example ${exFail.exampleNumber}: ${finalClassified.reason}`,
+          failedExampleNumber: exFail.exampleNumber,
+          unverifiedReference: isUnverifiedRef,
+        };
+      } else if (firstGeneratedFailure) {
+        const { tc, uRes, rRes } = firstGeneratedFailure;
         const initialEvidence: FailureEvidence = {
-          compileError: cmp.uRes.compileError,
-          timedOut: cmp.uRes.timedOut,
-          memoryLimitExceeded: cmp.uRes.memoryLimitExceeded,
-          measuredPeakKb: cmp.uRes.memoryKb ?? undefined,
-          errorText: cmp.uRes.error,
-          stderr: cmp.uRes.stderr,
+          compileError: uRes.compileError,
+          timedOut: uRes.timedOut,
+          memoryLimitExceeded: uRes.memoryLimitExceeded,
+          measuredPeakKb: uRes.memoryKb ?? undefined,
+          errorText: uRes.error,
+          stderr: uRes.stderr,
           failedOnOrdinaryInput,
           failedOnlyOnBoundary: tc.kind === 'edge' && !failedOnOrdinaryInput,
           ordinaryInputsPassedCount: ordinaryPassedCount,
@@ -923,119 +1306,124 @@ export function App() {
         const targetSig = getShrinkFailureSignature(initialEvidence);
 
         setIsShrinking(true);
-        setProgressText(`Found failing case (${tc.label}) — shrinking with validator…`);
-        let latestU = cmp.uRes;
-        let latestR = cmp.rRes;
+        setProgressText(`Shrinking first failing case (${tc.label})…`);
+        let latestU = uRes;
+        let latestR = rRes;
 
-        const shrinkMaxRuns = useBatchMode
-          ? Math.max(
-              1,
-              Math.min(
-                15,
-                Math.floor(judge0Runner.getQuotaStatus().remaining / Math.max(1, judge0Sides))
+        const judge0Sides = (studentNeedsJudge0 ? 1 : 0) + (refNeedsJudge0 ? 1 : 0);
+        const shrinkMaxRuns =
+          judge0Sides > 0
+            ? Math.max(
+                0,
+                Math.min(
+                  15,
+                  Math.floor(judge0Runner.getQuotaStatus().remaining / judge0Sides)
+                )
               )
-            )
-          : 40;
-        let shrinkSmallest = tc.stdin;
-        try {
-          const shrinkRes = await shrinkFailingInput(tc.stdin, {
-            validate: async (candidateStdin) => {
-              const val = await runValidatorInWorker(
-                pyodideRunner,
-                plan.validatorCode,
-                candidateStdin,
-                signal
-              );
-              return !val.error && !val.cancelled && val.valid;
-            },
-            isSameFailure: async (candidateStdin) => {
-              if (signal.aborted) return false;
-              const uCandidate = await runSingleProgram(
-                prepared.studentLang,
-                prepared.studentExecCode,
-                candidateStdin,
-                stateToRun.timeLimitSec,
-                signal
-              );
-              refreshQuota();
-              if (signal.aborted || uCandidate.cancelled) return false;
-              const rCandidate = await runSingleProgram(
-                prepared.refLang,
-                finalRefCode,
-                candidateStdin,
-                stateToRun.timeLimitSec,
-                signal
-              );
-              refreshQuota();
-              if (signal.aborted || rCandidate.cancelled) return false;
+            : 40;
 
-              let candCmp = classifyComparisonResult(uCandidate, rCandidate);
-              if (
-                checkerFn &&
-                (candCmp.kind === 'student_fail' || candCmp.kind === 'pass') &&
-                !uCandidate.error &&
-                !uCandidate.timedOut &&
-                uCandidate.stdout.trim() !== '' &&
-                rCandidate.stdout.trim() !== ''
-              ) {
-                const checked = await checkerFn(
+        let shrinkSmallest = tc.stdin;
+        if (shrinkMaxRuns > 0) {
+          try {
+            const shrinkRes = await shrinkFailingInput(tc.stdin, {
+              validate: async (candidateStdin) => {
+                const val = await runValidatorInWorker(
+                  pyodideRunner,
+                  plan.validatorCode,
                   candidateStdin,
-                  uCandidate.stdout,
-                  rCandidate.stdout,
                   signal
                 );
-                if (!checked.error) {
-                  candCmp = checked.ok
-                    ? { kind: 'pass', uRes: uCandidate, rRes: rCandidate, message: null }
-                    : {
-                        kind: 'student_fail',
-                        uRes: uCandidate,
-                        rRes: rCandidate,
-                        message: checked.reason || 'Mismatch',
-                      };
-                }
-              }
+                return !val.error && !val.cancelled && val.valid;
+              },
+              isSameFailure: async (candidateStdin) => {
+                if (signal.aborted) return false;
+                const uCandidate = await runSingleProgram(
+                  prepared.studentLang,
+                  prepared.studentExecCode,
+                  candidateStdin,
+                  stateToRun.timeLimitSec,
+                  signal
+                );
+                refreshQuota();
+                if (signal.aborted || uCandidate.cancelled) return false;
+                const rCandidate = await runSingleProgram(
+                  prepared.refLang,
+                  finalRefCode,
+                  candidateStdin,
+                  stateToRun.timeLimitSec,
+                  signal
+                );
+                refreshQuota();
+                if (signal.aborted || rCandidate.cancelled) return false;
 
-              if (candCmp.kind !== 'student_fail') return false;
-              const candSig = getShrinkFailureSignature({
-                compileError: uCandidate.compileError,
-                timedOut: uCandidate.timedOut,
-                memoryLimitExceeded: uCandidate.memoryLimitExceeded,
-                measuredPeakKb: uCandidate.memoryKb ?? undefined,
-                errorText: uCandidate.error,
-                stderr: uCandidate.stderr,
-                failedOnOrdinaryInput: true,
-              });
-              if (candSig === targetSig) {
-                latestU = uCandidate;
-                latestR = rCandidate;
-                return true;
-              }
-              return false;
-            },
-            onStep: (s) => {
-              if (!signal.aborted) {
-                setShrinkSteps((prev) => [...prev, s]);
-              }
-            },
-            signal,
-            maxRuns: shrinkMaxRuns,
-          });
-          shrinkSmallest = shrinkRes.smallestStdin;
-        } catch (err) {
-          if (err instanceof Judge0QuotaError || err instanceof Judge0ServiceError) {
-            setRunnerNotice(
-              `${err.message} Showing the smallest failing case found before the runner stopped.`
-            );
-          } else {
-            throw err;
+                let candCmp = classifyComparisonResult(uCandidate, rCandidate);
+                if (
+                  checkerFn &&
+                  (candCmp.kind === 'student_fail' || candCmp.kind === 'pass') &&
+                  !uCandidate.error &&
+                  !uCandidate.timedOut &&
+                  uCandidate.stdout.trim() !== '' &&
+                  rCandidate.stdout.trim() !== ''
+                ) {
+                  const checked = await checkerFn(
+                    candidateStdin,
+                    uCandidate.stdout,
+                    rCandidate.stdout,
+                    signal
+                  );
+                  if (!checked.error) {
+                    candCmp = checked.ok
+                      ? { kind: 'pass', uRes: uCandidate, rRes: rCandidate, message: null }
+                      : {
+                          kind: 'student_fail',
+                          uRes: uCandidate,
+                          rRes: rCandidate,
+                          message: checked.reason || 'Mismatch',
+                        };
+                  }
+                }
+
+                if (candCmp.kind !== 'student_fail') return false;
+                const candSig = getShrinkFailureSignature({
+                  compileError: uCandidate.compileError,
+                  timedOut: uCandidate.timedOut,
+                  memoryLimitExceeded: uCandidate.memoryLimitExceeded,
+                  measuredPeakKb: uCandidate.memoryKb ?? undefined,
+                  errorText: uCandidate.error,
+                  stderr: uCandidate.stderr,
+                  failedOnOrdinaryInput: true,
+                });
+                if (candSig === targetSig) {
+                  latestU = uCandidate;
+                  latestR = rCandidate;
+                  return true;
+                }
+                return false;
+              },
+              onStep: (s) => {
+                if (!signal.aborted) {
+                  setShrinkSteps((prev) => [...prev, s]);
+                }
+              },
+              signal,
+              maxRuns: shrinkMaxRuns,
+            });
+            shrinkSmallest = shrinkRes.smallestStdin;
+          } catch (err) {
+            if (err instanceof Judge0QuotaError || err instanceof Judge0ServiceError) {
+              setRunnerNotice(
+                `${err.message} Showing the smallest failing case found before the runner stopped.`
+              );
+            } else {
+              throw err;
+            }
           }
         }
-
         setIsShrinking(false);
+
         if (signal.aborted) {
           setProgressText('Stopped.');
-          break;
+          return;
         }
 
         const finalEvidence: FailureEvidence = {
@@ -1050,109 +1438,194 @@ export function App() {
           ordinaryInputsPassedCount: ordinaryPassedCount,
         };
         const finalClassified = classifyErrorCategory(finalEvidence);
-
-        setAutopsy({
+        finalAutopsy = {
           smallestStdin: shrinkSmallest,
           userResult: latestU,
           refResult: latestR,
           category: finalClassified.category,
           categoryReason: finalClassified.reason,
           unverifiedReference: isUnverifiedRef,
-        });
-        setCustomTestInput(shrinkSmallest);
-        setProgressText(
-          isUnverifiedRef
-            ? 'Found smallest valid failing input (unverified reference). Open Understand for report and hints.'
-            : 'Found smallest valid failing input. Open Understand for report and hints.'
-        );
+        };
+      } else if (maxStressFailedAutopsy) {
+        finalAutopsy = maxStressFailedAutopsy;
+      }
 
+      if (finalAutopsy) {
+        setAutopsy(finalAutopsy);
+        setCustomTestInput(finalAutopsy.smallestStdin);
         const updatedHistory = saveSession({
           id: `sess-${Date.now()}`,
           timestamp: Date.now(),
           problemTitle: stateToRun.title || 'Custom Problem',
-          smallestStdin: shrinkSmallest,
-          bugTag: finalClassified.category,
+          smallestStdin: finalAutopsy.smallestStdin,
+          bugTag: finalAutopsy.category,
           userCode: stateToRun.studentCode,
           refCode: finalRefCode,
         });
         setHistory(updatedHistory);
-        break;
       }
 
-      // 5. In full_question mode, run maximum-size stress check on student's code ONLY
-      // (checking time limit & crashes only, never running slow brute force at max constraints).
-      if (
-        !signal.aborted &&
-        !stoppedOnSmallSuite &&
-        stateToRun.mode === 'full_question' &&
-        plan.sizeParam &&
-        plan.sizeParam.max > 100
-      ) {
-          const stressRes = await generateMaxStressCases(pyodideRunner, plan, 501, 1, signal);
-          if (!signal.aborted && !stressRes.cancelled && stressRes.cases.length > 0) {
-            const st = stressRes.cases[0];
-            setTestTiles((prev) => [
-              ...prev,
-              { id: st.id, label: st.label, kind: 'stress', stdin: st.stdin, status: 'running' },
-            ]);
-            setProgressText(`Running ${st.label} (timeout & crash check only)…`);
-            const uStress = await runSingleProgram(
-              prepared.studentLang,
-              prepared.studentExecCode,
-              st.stdin,
-              stateToRun.timeLimitSec,
+      if (firstReferenceProblem && !finalAutopsy) {
+        setReferenceProblem(firstReferenceProblem);
+      }
+
+      if (firstEmptyOutput && !finalAutopsy) {
+        setEmptyOutputNotice(firstEmptyOutput.message);
+        setCustomTestInput(firstEmptyOutput.stdin);
+      }
+
+      // 9. Measure runtime at doubling sizes (runs for BOTH passing & failing code within budget!)
+      if (!signal.aborted && plan.sizeParam) {
+        const benchSizes = buildDoublingBenchmarkSizes(plan.sizeParam);
+        const benchInputs: Array<{ size: number; stdin: string }> = [];
+        setProgressText('Measuring runtime across doubling input sizes…');
+
+        for (const sz of benchSizes) {
+          for (let rep = 0; rep < 2; rep++) {
+            if (signal.aborted) break;
+            const gen = await runGeneratorInWorker(
+              pyodideRunner,
+              plan.generatorCode,
+              700 + sz * 10 + rep,
+              sz,
+              'random',
               signal
             );
-            refreshQuota();
-            if (!signal.aborted && !uStress.cancelled) {
-              setStressNote(
-                'Maximum-size test checked for time limit and crashes only (correctness was not checked here because the reference is a slow brute force).'
+            if (signal.aborted || gen.cancelled) break;
+            if (gen.error || gen.inputText === null || gen.inputText.length > 2_400_000) {
+              continue;
+            }
+            const val = await runValidatorInWorker(
+              pyodideRunner,
+              plan.validatorCode,
+              gen.inputText,
+              signal
+            );
+            if (!val.cancelled && !val.error && val.valid) {
+              benchInputs.push({ size: sz, stdin: gen.inputText });
+            }
+          }
+        }
+
+        if (!signal.aborted && benchInputs.length > 0) {
+          if (prepared.studentLang === 'python') {
+            const benchTimeout = Math.min(
+              1500,
+              Math.max(500, Math.round(stateToRun.timeLimitSec * 1000))
+            );
+            for (const b of benchInputs) {
+              if (signal.aborted) break;
+              const r = await pyodideRunner.run(
+                prepared.studentExecCode,
+                b.stdin,
+                benchTimeout,
+                signal
               );
-              const stressFailed =
-                Boolean(uStress.error) || uStress.timedOut || Boolean(uStress.memoryLimitExceeded);
-              setTestTiles((prev) =>
-                prev.map((t) =>
-                  t.id === st.id ? { ...t, status: stressFailed ? 'fail' : 'pass' } : t
-                )
+              if (signal.aborted || r.cancelled) break;
+              measuredSamples.push({ n: b.size, durationMs: r.durationMs });
+              if (r.timedOut || r.error) break;
+            }
+          } else {
+            const remaining = judge0Runner.getQuotaStatus().remaining;
+            if (remaining < 2) {
+              setBenchmarkNote(
+                'Doubling-size server benchmark was skipped to stay within the session run budget; showing suite timings instead.'
               );
-              if (stressFailed) {
-                const stressCat = classifyErrorCategory({
-                  timedOut: uStress.timedOut,
-                  memoryLimitExceeded: uStress.memoryLimitExceeded,
-                  measuredPeakKb: uStress.memoryKb ?? undefined,
-                  errorText: uStress.error,
-                  stderr: uStress.stderr,
-                });
-                setAutopsy({
-                  smallestStdin: st.stdin,
-                  userResult: uStress,
-                  refResult: {
-                    stdout: '(Not checked — slow brute force skipped at maximum constraints)',
-                    stderr: '',
-                    error: null,
-                    timedOut: false,
-                    durationMs: 0,
-                  },
-                  category: stressCat.category,
-                  categoryReason: `${stressCat.reason} (Max-size stress check — correctness not checked here.)`,
-                  unverifiedReference: isUnverifiedRef,
-                  maxStressOnly: true,
-                });
-                setProgressText(
-                  isUnverifiedRef
-                    ? 'Failed max-size stress check (unverified reference).'
-                    : 'Failed max-size stress check.'
+            } else {
+              const allowedInputs = benchInputs.slice(0, remaining);
+              if (allowedInputs.length < benchInputs.length) {
+                setBenchmarkNote(
+                  `Measured ${allowedInputs.length} of ${benchInputs.length} benchmark points to stay within the session Judge0 budget.`
                 );
-              } else {
-                setProgressText(
-                  isUnverifiedRef
-                    ? 'Passed all checks including max-size stress (unverified reference).'
-                    : 'Passed all checks including max-size stress.'
+              }
+              try {
+                const bRes = await judge0Runner.runBatch(
+                  prepared.studentLang,
+                  prepared.studentExecCode,
+                  allowedInputs.map((b) => b.stdin),
+                  stateToRun.timeLimitSec,
+                  signal
                 );
+                refreshQuota();
+                for (let idx = 0; idx < bRes.length; idx++) {
+                  if (bRes[idx].cancelled) break;
+                  measuredSamples.push({
+                    n: allowedInputs[idx].size,
+                    durationMs: bRes[idx].durationMs,
+                  });
+                }
+              } catch (err) {
+                if (err instanceof Judge0QuotaError || err instanceof Judge0ServiceError) {
+                  setBenchmarkNote(`Doubling-size server benchmark skipped: ${err.message}`);
+                } else {
+                  throw err;
+                }
               }
             }
           }
+        }
       }
+
+      if (signal.aborted) {
+        setProgressText('Stopped.');
+        return;
+      }
+
+      setTimingSamples(measuredSamples);
+      const medianPoints = aggregateMedianTimings(measuredSamples);
+      const totalCount = passedCount + failedCount + skippedCount;
+
+      const preAnalysis = computeUnifiedTleAnalysis({
+        points: medianPoints,
+        maxN: plan.sizeParam?.max ?? 100000,
+        timeLimitSec: stateToRun.timeLimitSec,
+        language: prepared.studentLang,
+        constraintsText: stateToRun.inputFormatAndConstraints,
+        measuredMaxStressResult: measuredMaxResult,
+        aiAnalysis: null,
+      });
+
+      const exampleFailedNum = firstExampleFailure?.exampleNumber;
+      let headline: string;
+      let isPass = false;
+
+      if (exampleFailedNum) {
+        headline = `Your code fails Example ${exampleFailedNum}${finalAutopsy ? ` (${ERROR_CATEGORY_LABELS[finalAutopsy.category]})` : ''}${isUnverifiedRef ? ' (unverified reference)' : ''}.`;
+      } else if (finalAutopsy) {
+        headline = `Your code failed ${failedCount} of ${Math.max(1, totalCount)} checks — ${ERROR_CATEGORY_LABELS[finalAutopsy.category]}${isUnverifiedRef ? ' (unverified reference)' : ''}.`;
+      } else if (firstEmptyOutput) {
+        headline = `Nothing was printed by either solution${firstEmptyOutput.exampleNum ? ` (fails Example ${firstEmptyOutput.exampleNum})` : ''}.`;
+      } else if (firstReferenceProblem) {
+        headline = `A problem occurred in the reference solution (${firstReferenceProblem.message}); your code was not marked failed.`;
+      } else if (stressSkippedReason) {
+        isPass = true;
+        headline = `All ${passedCount} executed checks passed, though the max-size check was skipped${isUnverifiedRef ? ' (unverified reference)' : ''}.`;
+      } else {
+        isPass = true;
+        const tlePhrase =
+          preAnalysis.finalVerdict === 'likely_tle'
+            ? 'is likely to exceed the time limit'
+            : preAnalysis.finalVerdict === 'risky'
+              ? 'is close to the time limit'
+              : 'looks fast enough for the time limit';
+        headline = `All ${passedCount} checks passed${keptExamples.length > 0 ? ` (including ${keptExamples.length} example${keptExamples.length === 1 ? '' : 's'})` : ''}, and your solution ${tlePhrase}${isUnverifiedRef ? ' (unverified reference)' : ''}.`;
+      }
+
+      setSubmissionVerdict({
+        headline,
+        isPass,
+        passedCount,
+        failedCount,
+        skippedCount,
+        totalCount,
+        failedExampleNumber: exampleFailedNum,
+        unverifiedReference: isUnverifiedRef,
+      });
+      setProgressText(headline);
+      setStep('understand');
+
+      // Kick off AI complexity analysis asynchronously using real measured timings
+      void runAiComplexityAnalysis(stateToRun, medianPoints, finalAutopsy, signal);
     } catch (err) {
       refreshQuota();
       setTestTiles((prev) =>
@@ -1245,9 +1718,15 @@ export function App() {
         }
         return;
       }
+      if (inputState.ambiguities.length > 0 && !inputState.ambiguitiesResolved) {
+        setInputValidationError(
+          'Clarify the flagged ambiguities in the rules and check the confirmation box before continuing.'
+        );
+        return;
+      }
       if (!inputState.questionConfirmed) {
         setInputValidationError(
-          'Confirm the extracted input format, output format, and time limit (or clarify any flagged ambiguities) before continuing.'
+          'Confirm the extracted input format, output format, and time limit before continuing.'
         );
         return;
       }
@@ -1384,6 +1863,13 @@ export function App() {
               error: autopsy.userResult.error,
             }
           : undefined,
+        measuredTimings:
+          timingSamples.length > 0
+            ? aggregateMedianTimings(timingSamples).map((t) => ({
+                n: t.n,
+                durationMs: t.durationMs,
+              }))
+            : undefined,
       });
       setCoachResponses((prev) => ({ ...prev, [mode]: res }));
     } catch (err) {
@@ -1631,6 +2117,7 @@ export function App() {
                         {(tile.status === 'fail' || tile.status === 'empty_output') && (
                           <XCircle size={13} />
                         )}
+                        {tile.status === 'skipped' && <AlertTriangle size={13} />}
                       </span>
                     </motion.div>
                   ))}
@@ -1774,17 +2261,91 @@ export function App() {
               </button>
             </div>
 
+            {/* 1. Verdict in one sentence */}
+            {submissionVerdict && (
+              <section className="verdict-hero-card" aria-label="Submission verdict">
+                <div className="verdict-hero-top">
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <span
+                      className={`verdict-pill ${
+                        submissionVerdict.isPass ? 'verdict-pass' : 'verdict-fail'
+                      }`}
+                    >
+                      {submissionVerdict.isPass ? 'Checks Passed' : 'Needs Attention'}
+                    </span>
+                    {submissionVerdict.failedExampleNumber && (
+                      <span className="verdict-pill verdict-fail">
+                        fails Example {submissionVerdict.failedExampleNumber}
+                      </span>
+                    )}
+                    {submissionVerdict.unverifiedReference && (
+                      <span className="verdict-pill verdict-risky">unverified reference</span>
+                    )}
+                  </div>
+                  <div className="report-stats-row">
+                    <span className="detect-pill">Passed: {submissionVerdict.passedCount}</span>
+                    <span className="detect-pill">Failed: {submissionVerdict.failedCount}</span>
+                    {submissionVerdict.skippedCount > 0 && (
+                      <span className="detect-pill">Skipped: {submissionVerdict.skippedCount}</span>
+                    )}
+                  </div>
+                </div>
+                <p className="verdict-headline">{submissionVerdict.headline}</p>
+              </section>
+            )}
+
+            {unverifiedReference && (
+              <div className="banner-warning" role="status">
+                <AlertTriangle size={16} />
+                <span>
+                  <strong>Unverified reference:</strong> No sample examples were included in the question, so all verdicts carry the &ldquo;unverified reference&rdquo; label.
+                </span>
+              </div>
+            )}
+
+            {stressNote && (
+              <div className="banner-warning" role="status">
+                <AlertTriangle size={16} />
+                <span>{stressNote}</span>
+              </div>
+            )}
+
+            {runnerNotice && !autopsy && (
+              <div className="banner-warning" role="status">
+                <AlertTriangle size={16} />
+                <span>{runnerNotice}</span>
+              </div>
+            )}
+
+            {referenceProblem && !autopsy && (
+              <section className="results-section" aria-live="polite">
+                <div className="banner-error" role="alert">
+                  <AlertTriangle size={16} />
+                  <div>
+                    <strong>Reference problem:</strong> {referenceProblem.message} Your code was not blamed for this failure.
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {/* 2 & 3. Smallest failing input, expected/actual output, difference, and 3 hint levels */}
             {autopsy ? (
               <section className="autopsy-section">
                 <div className="results-header">
                   <h2>
                     Smallest Failing Case — {ERROR_CATEGORY_LABELS[autopsy.category]}
+                    {autopsy.failedExampleNumber ? ` (fails Example ${autopsy.failedExampleNumber})` : ''}
                     {autopsy.unverifiedReference ? ' (unverified reference)' : ''}
                   </h2>
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     <span className="verdict-pill verdict-fail">
                       {ERROR_CATEGORY_LABELS[autopsy.category]}
                     </span>
+                    {autopsy.failedExampleNumber && (
+                      <span className="verdict-pill verdict-fail">
+                        fails Example {autopsy.failedExampleNumber}
+                      </span>
+                    )}
                     {autopsy.unverifiedReference && (
                       <span className="verdict-pill verdict-risky">
                         unverified reference
@@ -1800,12 +2361,30 @@ export function App() {
                   </pre>
                 </div>
                 <div className="results-grid">
-                  <ResultCard title="Your Output" result={autopsy.userResult} />
                   <ResultCard
-                    title="Expected Output (Working Solution)"
+                    title={
+                      autopsy.maxStressOnly
+                        ? 'Expected Output (Max-size stress check)'
+                        : 'Expected Output (Reference)'
+                    }
                     result={autopsy.refResult}
                   />
+                  <ResultCard title="Your Output" result={autopsy.userResult} />
                 </div>
+
+                {!autopsy.userResult.error &&
+                  !autopsy.userResult.compileError &&
+                  !autopsy.maxStressOnly && (
+                    <div className="diff-highlight-box">
+                      Difference:{' '}
+                      {
+                        computeOutputDiff(
+                          autopsy.refResult.stdout,
+                          autopsy.userResult.stdout
+                        ).summary
+                      }
+                    </div>
+                  )}
 
                 <div className="coach-box">
                   <div className="coach-actions">
@@ -1850,15 +2429,6 @@ export function App() {
                         {coachLoading === 'solution' ? 'Loading…' : 'Show Fix'}
                       </button>
                     )}
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      disabled={coachLoading !== null}
-                      onClick={() => handleAskCoach('analysis')}
-                    >
-                      <Cpu size={15} />
-                      {coachLoading === 'analysis' ? 'Analyzing…' : 'Analyze Complexity'}
-                    </button>
                   </div>
 
                   {coachError && (
@@ -1868,7 +2438,7 @@ export function App() {
                     </div>
                   )}
 
-                  {(['hint1', 'hint2', 'hint3', 'solution', 'analysis'] as CoachMode[]).map(
+                  {(['hint1', 'hint2', 'hint3', 'solution'] as CoachMode[]).map(
                     (m) => {
                       const r = coachResponses[m];
                       if (!r) return null;
@@ -1882,16 +2452,6 @@ export function App() {
                           </div>
                           <div className="coach-card-body">
                             <p>{r.message}</p>
-                            {m === 'analysis' && (
-                              <div className="analysis-meta">
-                                {r.time_complexity && <span>Time: {r.time_complexity}</span>}
-                                {r.space_complexity && <span>Space: {r.space_complexity}</span>}
-                                {r.tle_risk && <span>TLE Risk: {r.tle_risk}</span>}
-                                {r.lines?.length > 0 && (
-                                  <span>Dominant lines: {r.lines.join(', ')}</span>
-                                )}
-                              </div>
-                            )}
                           </div>
                         </div>
                       );
@@ -1913,6 +2473,7 @@ export function App() {
               </div>
             )}
 
+            {/* 4. Time and space complexity, runtime graph, and TLE verdict (always shown!) */}
             <SpeedLabPanel
               executableCode={benchmarkPrepared.code}
               language={inputState.studentLang}
@@ -1920,7 +2481,18 @@ export function App() {
               driverError={benchmarkPrepared.error}
               testPlan={activePlan}
               timeLimitSec={inputState.timeLimitSec}
+              constraintsText={inputState.inputFormatAndConstraints}
+              initialSamples={timingSamples}
+              benchmarkNote={benchmarkNote}
+              maxStressResult={maxStressResult}
+              aiAnalysis={coachResponses.analysis ?? null}
+              aiAnalysisLoading={coachLoading === 'analysis'}
+              aiAnalysisError={coachError}
               onQuotaUpdate={refreshQuota}
+              onSamplesChange={setTimingSamples}
+              onRequestAiAnalysis={(pts: TimingPoint[]) => {
+                void runAiComplexityAnalysis(inputState, pts, autopsy);
+              }}
             />
 
             <PatternsPanel

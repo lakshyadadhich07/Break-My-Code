@@ -4,7 +4,7 @@ import {
   detectAnyOrderHint,
   normalizeTypeName,
 } from './codeStyle.ts';
-import type { QuestionExample } from './types.ts';
+import type { ProblemInputState, QuestionExample } from './types.ts';
 
 export interface ExtractedQuestionDetails {
   inputFormatAndConstraints: string;
@@ -142,4 +142,54 @@ export async function extractQuestionDetails(
   }
 
   return validateExtractedQuestion(data);
+}
+
+export function canConfirmQuestionRules(state: ProblemInputState): boolean {
+  return state.ambiguities.length === 0 || state.ambiguitiesResolved;
+}
+
+/**
+ * Apply an edit to an extracted question confirmation field.
+ * Preserves unresolved ambiguities when unrelated fields (or any rule edits
+ * prior to explicit clarification) are modified.
+ */
+export function updateConfirmedQuestionField(
+  state: ProblemInputState,
+  patch: {
+    inputFormatAndConstraints?: string;
+    outputFormat?: string;
+    timeLimitSec?: number;
+    examples?: QuestionExample[];
+    examplesDetected?: boolean;
+    ambiguitiesResolved?: boolean;
+    questionConfirmed?: boolean;
+  }
+): ProblemInputState {
+  const nextAmbiguitiesResolved =
+    state.ambiguities.length === 0
+      ? true
+      : patch.ambiguitiesResolved !== undefined
+        ? patch.ambiguitiesResolved
+        : state.ambiguitiesResolved;
+
+  const canConfirm = state.ambiguities.length === 0 || nextAmbiguitiesResolved;
+  const nextConfirmed =
+    patch.questionConfirmed !== undefined
+      ? canConfirm && patch.questionConfirmed
+      : state.questionConfirmed && canConfirm;
+
+  return {
+    ...state,
+    ...(patch.inputFormatAndConstraints !== undefined
+      ? { inputFormatAndConstraints: patch.inputFormatAndConstraints }
+      : {}),
+    ...(patch.outputFormat !== undefined ? { outputFormat: patch.outputFormat } : {}),
+    ...(patch.timeLimitSec !== undefined ? { timeLimitSec: patch.timeLimitSec } : {}),
+    ...(patch.examples !== undefined ? { examples: patch.examples } : {}),
+    ...(patch.examplesDetected !== undefined
+      ? { examplesDetected: patch.examplesDetected }
+      : {}),
+    ambiguitiesResolved: nextAmbiguitiesResolved,
+    questionConfirmed: nextConfirmed,
+  };
 }

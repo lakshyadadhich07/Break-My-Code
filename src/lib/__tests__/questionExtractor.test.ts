@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  canConfirmQuestionRules,
   normalizeTimeLimitSec,
+  updateConfirmedQuestionField,
   validateExtractedQuestion,
 } from '../questionExtractor';
 import {
@@ -36,6 +38,41 @@ describe('questionExtractor validation', () => {
     expect(normalizeTimeLimitSec(2.5)).toBe(2.5);
     expect(normalizeTimeLimitSec('0')).toBe(1);
     expect(normalizeTimeLimitSec(-3)).toBe(1);
+  });
+
+  it('4B Fix 5: editing unrelated fields does not resolve ambiguities or auto-confirm rules', () => {
+    const base = {
+      ...BUGGY_EXAMPLE_STATE,
+      ambiguities: ['Clarify whether elements can be negative.'],
+      ambiguitiesResolved: false,
+      questionConfirmed: false,
+    };
+
+    const afterTimeEdit = updateConfirmedQuestionField(base, { timeLimitSec: 2 });
+    expect(afterTimeEdit.ambiguitiesResolved).toBe(false);
+    expect(afterTimeEdit.questionConfirmed).toBe(false);
+    expect(canConfirmQuestionRules(afterTimeEdit)).toBe(false);
+
+    const afterExampleEdit = updateConfirmedQuestionField(afterTimeEdit, {
+      examples: [{ input: '2\n1 3', output: '4' }],
+      examplesDetected: true,
+    });
+    expect(afterExampleEdit.ambiguitiesResolved).toBe(false);
+    expect(afterExampleEdit.questionConfirmed).toBe(false);
+
+    // Explicit confirm button attempt while ambiguities are unresolved stays false
+    const tryConfirmEarly = updateConfirmedQuestionField(afterExampleEdit, {
+      questionConfirmed: true,
+    });
+    expect(tryConfirmEarly.questionConfirmed).toBe(false);
+
+    // Explicitly marking ambiguities resolved unlocks confirmation
+    const afterResolve = updateConfirmedQuestionField(afterExampleEdit, {
+      ambiguitiesResolved: true,
+      questionConfirmed: true,
+    });
+    expect(afterResolve.ambiguitiesResolved).toBe(true);
+    expect(afterResolve.questionConfirmed).toBe(true);
   });
 });
 

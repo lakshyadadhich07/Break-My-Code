@@ -10,7 +10,11 @@ import {
   runCheckerInWorker,
   runValidatorInWorker,
 } from './testPlanner.ts';
-import type { QuestionExample, TestPlan } from './types.ts';
+import {
+  type OutputCheckerFn,
+  classifyComparisonResult,
+} from './testRunner.ts';
+import type { QuestionExample, RunResult, TestPlan } from './types.ts';
 
 function splitTopLevelAssignments(raw: string): string[] {
   const parts: string[] = [];
@@ -216,12 +220,36 @@ export function resolveBruteForceCode(
   }
 
   const bfStyle = detectCodeStyle(bruteForceCode, 'python');
-  if (studentStyle === 'leetcode' && sig && bfStyle === 'leetcode') {
+  if (studentStyle === 'leetcode') {
+    if (!sig) {
+      return {
+        ok: false,
+        code: '',
+        error:
+          'Cannot prepare the brute-force reference because no LeetCode method signature was detected.',
+      };
+    }
+    if (bfStyle !== 'leetcode') {
+      return {
+        ok: false,
+        code: '',
+        error:
+          'Generated Python brute force reads stdin instead of defining a LeetCode method/Solution class.',
+      };
+    }
     const bfSig = extractMethodSignature(bruteForceCode, 'python');
+    if (!bfSig) {
+      return {
+        ok: false,
+        code: '',
+        error:
+          'Could not find a callable method inside the generated Python brute-force code.',
+      };
+    }
     const mergedSig: MethodSignature = {
       ...sig,
-      className: bfSig ? bfSig.className : sig.className,
-      methodName: bfSig?.methodName || sig.methodName,
+      className: bfSig.className,
+      methodName: bfSig.methodName || sig.methodName,
     };
     const built = buildPythonLeetCodeDriver(bruteForceCode, mergedSig);
     if (!built.supported) {
@@ -234,7 +262,176 @@ export function resolveBruteForceCode(
     return { ok: true, code: built.wrappedCode };
   }
 
+  if (bfStyle === 'leetcode') {
+    return {
+      ok: false,
+      code: '',
+      error:
+        'Generated Python brute force was written as a LeetCode class/function instead of reading standard input.',
+    };
+  }
+
   return { ok: true, code: bruteForceCode };
+}
+
+export interface StudentExampleEvalResult {
+  exampleNumber: number;
+  kind: 'pass' | 'student_fail' | 'empty_output' | 'cancelled';
+  stdin: string;
+  expectedOutput: string;
+  actualOutput: string;
+  uRes: RunResult;
+  rRes: RunResult;
+  failLabel: string | null;
+  message: string | null;
+}
+
+/**
+ * Evaluate student execution results on every converted question example.
+ * Failures are explicitly tagged with "fails Example N" so they are never
+ * concealed or reported as a pass.
+ */
+export async function evaluateStudentExamples(
+  examples: Array<{ input: string; expectedOutput: string }>,
+  studentResults: RunResult[],
+  studentStyle: CodeStyle,
+  sig: MethodSignature | null,
+  checkerFn?: OutputCheckerFn,
+  signal?: AbortSignal
+): Promise<StudentExampleEvalResult[]> {
+  const driverSig = studentStyle === 'leetcode' ? sig : null;
+  const out: StudentExampleEvalResult[] = [];
+
+  for (let i = 0; i < examples.length; i++) {
+    const exampleNumber = i + 1;
+    const ex = examples[i];
+    const uRes = studentResults[i];
+    const rRes: RunResult = {
+      stdout: ex.expectedOutput,
+      stderr: '',
+      error: null,
+      timedOut: false,
+      durationMs: 0,
+    };
+
+    if (signal?.aborted || !uRes || uRes.cancelled) {
+      out.push({
+        exampleNumber,
+        kind: 'cancelled',
+        stdin: ex.input,
+        expectedOutput: ex.expectedOutput,
+        actualOutput: '',
+        uRes: uRes ?? {
+          stdout: '',
+          stderr: '',
+          error: 'Cancelled',
+          timedOut: false,
+          cancelled: true,
+          durationMs: 0,
+        },
+        rRes,
+        failLabel: null,
+        message: 'Stopped.',
+      });
+      continue;
+    }
+
+    const actualNorm = convertExampleOutputForDriver(uRes.stdout, driverSig);
+    const normalizedStudentRes: RunResult = {
+      ...uRes,
+      stdout: actualNorm,
+    };
+
+    let cmp = classifyComparisonResult(normalizedStudentRes, rRes);
+    if (
+      checkerFn &&
+      (cmp.kind === 'student_fail' || cmp.kind === 'pass') &&
+      !uRes.error &&
+      !uRes.timedOut &&
+      uRes.stdout.trim() !== '' &&
+      ex.expectedOutput.trim() !== ''
+    ) {
+      const checked = await checkerFn(ex.input, uRes.stdout, ex.expectedOutput, signal);
+      if (checked.cancelled) {
+        out.push({
+          exampleNumber,
+          kind: 'cancelled',
+          stdin: ex.input,
+          expectedOutput: ex.expectedOutput,
+          actualOutput: actualNorm,
+          uRes,
+          rRes,
+          failLabel: null,
+          message: 'Stopped.',
+        });
+        continue;
+      }
+      if (!checked.error) {
+        cmp = checked.ok
+          ? { kind: 'pass', uRes: normalizedStudentRes, rRes, message: null }
+          : {
+              kind: 'student_fail',
+              uRes: normalizedStudentRes,
+              rRes,
+              message:
+                checked.reason || `Output failed checker on Example ${exampleNumber}.`,
+            };
+      }
+    }
+
+    if (cmp.kind === 'pass') {
+      out.push({
+        exampleNumber,
+        kind: 'pass',
+        stdin: ex.input,
+        expectedOutput: ex.expectedOutput,
+        actualOutput: actualNorm,
+        uRes,
+        rRes,
+        failLabel: null,
+        message: null,
+      });
+      continue;
+    }
+
+    if (cmp.kind === 'empty_output') {
+      const failLabel = `fails Example ${exampleNumber}`;
+      out.push({
+        exampleNumber,
+        kind: 'empty_output',
+        stdin: ex.input,
+        expectedOutput: ex.expectedOutput,
+        actualOutput: actualNorm,
+        uRes,
+        rRes,
+        failLabel,
+        message: `Your code ${failLabel}: nothing was printed for Example ${exampleNumber}.`,
+      });
+      continue;
+    }
+
+    const failLabel = `fails Example ${exampleNumber}`;
+    const detail = uRes.compileError
+      ? uRes.error || 'compile error'
+      : uRes.timedOut
+        ? 'timed out'
+        : uRes.error
+          ? uRes.error
+          : `expected "${ex.expectedOutput || '(empty)'}", got "${actualNorm || '(empty)'}"`;
+    out.push({
+      exampleNumber,
+      kind: 'student_fail',
+      stdin: ex.input,
+      expectedOutput: ex.expectedOutput,
+      actualOutput: actualNorm,
+      uRes,
+      rRes,
+      failLabel,
+      message: `Your code ${failLabel}: ${detail}.`,
+    });
+  }
+
+  return out;
 }
 
 export async function verifyPlanExamples(

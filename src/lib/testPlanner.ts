@@ -429,17 +429,41 @@ export async function generateMaxStressCases(
   baseSeed = 501,
   count = 1,
   signal?: AbortSignal
-): Promise<{ cases: GeneratedTestCase[]; error: string | null; cancelled?: boolean }> {
-  if (!plan.supported || !plan.sizeParam || plan.sizeParam.max <= 100) {
-    return { cases: [], error: null };
+): Promise<{
+  cases: GeneratedTestCase[];
+  skippedReason: string | null;
+  error: string | null;
+  cancelled?: boolean;
+}> {
+  if (!plan.supported || !plan.generatorCode.trim() || !plan.validatorCode.trim()) {
+    return {
+      cases: [],
+      skippedReason:
+        'Max-size stress check was skipped: generator or validator is unavailable.',
+      error: null,
+    };
+  }
+
+  if (!plan.sizeParam) {
+    return {
+      cases: [],
+      skippedReason:
+        'Max-size stress check was skipped: no single scaling size parameter was identified.',
+      error: null,
+    };
+  }
+
+  if (plan.sizeParam.max <= 100) {
+    return { cases: [], skippedReason: null, error: null };
   }
 
   const maxSize = Math.min(plan.sizeParam.max, 200_000);
   const cases: GeneratedTestCase[] = [];
+  let lastFailureReason: string | null = null;
 
   for (let i = 0; i < count; i++) {
     if (signal?.aborted) {
-      return { cases, error: 'Cancelled', cancelled: true };
+      return { cases, skippedReason: 'Max-size stress check was cancelled.', error: 'Cancelled', cancelled: true };
     }
     const seed = baseSeed + i;
     const gen = await runGeneratorInWorker(
@@ -450,8 +474,15 @@ export async function generateMaxStressCases(
       'max',
       signal
     );
-    if (gen.cancelled) return { cases, error: 'Cancelled', cancelled: true };
-    if (gen.error || gen.inputText === null || gen.inputText.length > 2_400_000) {
+    if (gen.cancelled) {
+      return { cases, skippedReason: 'Max-size stress check was cancelled.', error: 'Cancelled', cancelled: true };
+    }
+    if (gen.error || gen.inputText === null) {
+      lastFailureReason = gen.error || 'Generator returned no max-size input.';
+      continue;
+    }
+    if (gen.inputText.length > 2_400_000) {
+      lastFailureReason = `Generated max-size input (${plan.sizeParam.name}=${maxSize}) exceeded the 2.4 MB execution payload cap.`;
       continue;
     }
 
@@ -461,18 +492,35 @@ export async function generateMaxStressCases(
       gen.inputText,
       signal
     );
-    if (val.cancelled) return { cases, error: 'Cancelled', cancelled: true };
-    if (!val.error && val.valid) {
-      cases.push({
-        id: `stress-max-${i}`,
-        label: `Max stress (${plan.sizeParam.name}=${maxSize})`,
-        kind: 'stress',
-        profile: 'max',
-        seed,
-        stdin: gen.inputText,
-      });
+    if (val.cancelled) {
+      return { cases, skippedReason: 'Max-size stress check was cancelled.', error: 'Cancelled', cancelled: true };
     }
+    if (val.error) {
+      lastFailureReason = `Validator errored on max-size input: ${val.error}`;
+      continue;
+    }
+    if (!val.valid) {
+      lastFailureReason = `Validator rejected generated max-size input (${plan.sizeParam.name}=${maxSize}): ${val.reason || 'invalid format'}.`;
+      continue;
+    }
+
+    cases.push({
+      id: `stress-max-${i}`,
+      label: `Max stress (${plan.sizeParam.name}=${maxSize})`,
+      kind: 'stress',
+      profile: 'max',
+      seed,
+      stdin: gen.inputText,
+    });
   }
 
-  return { cases, error: null };
+  if (cases.length === 0) {
+    return {
+      cases,
+      skippedReason: `Max-size stress check (${plan.sizeParam.name}=${maxSize}) was skipped: ${lastFailureReason || 'could not generate a valid max-size input.'}`,
+      error: null,
+    };
+  }
+
+  return { cases, skippedReason: null, error: null };
 }

@@ -88,6 +88,7 @@ export interface ProblemInputState {
   questionExtracted: boolean;
   questionConfirmed: boolean;
   ambiguities: string[];
+  ambiguitiesResolved: boolean;
   examplesDetected: boolean;
   methodSignature: MethodSignature | null;
   signatureConfirmed: boolean;
@@ -172,7 +173,7 @@ def generate(seed: int, size: int, profile: str) -> str:
     if profile == "min":
         n = 1
     elif profile == "max":
-        n = max(2, min(200, n))
+        n = max(2, n)
     if profile == "all_equal":
         v = rng.randint(lo, hi)
         arr = [v] * n
@@ -280,6 +281,7 @@ if __name__ == "__main__":
   questionExtracted: true,
   questionConfirmed: true,
   ambiguities: [],
+  ambiguitiesResolved: true,
   examplesDetected: false,
   methodSignature: null,
   signatureConfirmed: false,

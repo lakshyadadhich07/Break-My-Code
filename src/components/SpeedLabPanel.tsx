@@ -7,8 +7,17 @@ import {
   YAxis,
   Tooltip,
   CartesianGrid,
+  ReferenceLine,
 } from 'recharts';
-import { Gauge, Play, Square, AlertTriangle } from 'lucide-react';
+import { Gauge, Play, Square, AlertTriangle, Cpu, Loader2 } from 'lucide-react';
+import type { CoachResponse, TleRisk } from '../lib/aiCoach.ts';
+import {
+  type TimingPoint,
+  type TimingSample,
+  aggregateMedianTimings,
+  buildDoublingBenchmarkSizes,
+  computeUnifiedTleAnalysis,
+} from '../lib/complexity.ts';
 import {
   Judge0QuotaError,
   Judge0ServiceError,
@@ -16,12 +25,7 @@ import {
 } from '../lib/judge0Client.ts';
 import { pyodideRunner } from '../lib/pyodideRunner.ts';
 import { runGeneratorInWorker, runValidatorInWorker } from '../lib/testPlanner.ts';
-import type { SupportedLanguage, TestPlan } from '../lib/types.ts';
-
-interface TimingPoint {
-  n: number;
-  durationMs: number;
-}
+import type { RunResult, SupportedLanguage, TestPlan } from '../lib/types.ts';
 
 interface SpeedLabPanelProps {
   executableCode: string;
@@ -30,7 +34,29 @@ interface SpeedLabPanelProps {
   driverError?: string;
   testPlan: TestPlan | null;
   timeLimitSec: number;
+  constraintsText: string;
+  initialSamples?: TimingSample[];
+  benchmarkNote?: string | null;
+  maxStressResult?: RunResult | null;
+  aiAnalysis?: CoachResponse | null;
+  aiAnalysisLoading?: boolean;
+  aiAnalysisError?: string | null;
   onQuotaUpdate?: () => void;
+  onSamplesChange?: (samples: TimingSample[]) => void;
+  onRequestAiAnalysis?: (points: TimingPoint[]) => void;
+}
+
+function tleRiskBadge(risk: TleRisk): { label: string; cls: string } {
+  switch (risk) {
+    case 'likely_pass':
+      return { label: 'Likely Passes', cls: 'verdict-pass' };
+    case 'risky':
+      return { label: 'Risky', cls: 'verdict-risky' };
+    case 'likely_tle':
+      return { label: 'Likely TLE', cls: 'verdict-fail' };
+    default:
+      return { label: 'Uncertain', cls: 'verdict-unknown' };
+  }
 }
 
 export function SpeedLabPanel({
@@ -40,12 +66,27 @@ export function SpeedLabPanel({
   driverError,
   testPlan,
   timeLimitSec,
+  constraintsText,
+  initialSamples = [],
+  benchmarkNote,
+  maxStressResult,
+  aiAnalysis,
+  aiAnalysisLoading = false,
+  aiAnalysisError,
   onQuotaUpdate,
+  onSamplesChange,
+  onRequestAiAnalysis,
 }: SpeedLabPanelProps) {
-  const [timings, setTimings] = useState<TimingPoint[]>([]);
+  const [localBench, setLocalBench] = useState<{
+    source: TimingSample[];
+    data: TimingSample[];
+  } | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  const samples =
+    localBench && localBench.source === initialSamples ? localBench.data : initialSamples;
 
   const maxConstraintN = useMemo(() => {
     if (testPlan?.sizeParam) {
@@ -54,17 +95,49 @@ export function SpeedLabPanel({
     return 100000;
   }, [testPlan]);
 
-  const [sliderN, setSliderN] = useState<number>(Math.min(10000, maxConstraintN));
+  const [customSlider, setCustomSlider] = useState<{
+    forMax: number;
+    value: number;
+  } | null>(null);
+  const sliderN =
+    customSlider && customSlider.forMax === maxConstraintN
+      ? customSlider.value
+      : maxConstraintN;
 
-  const benchSizes = useMemo(() => {
-    if (!testPlan?.sizeParam) return [];
-    const minN = Math.max(1, testPlan.sizeParam.min);
-    const maxN = Math.min(testPlan.sizeParam.max, 800);
-    const base = [50, 100, 200, 400, 800]
-      .map((s) => Math.max(minN, Math.min(maxN, s)))
-      .filter((v, idx, arr) => arr.indexOf(v) === idx);
-    return base.length > 0 ? base : [minN];
-  }, [testPlan]);
+  const benchSizes = useMemo(
+    () => buildDoublingBenchmarkSizes(testPlan?.sizeParam ?? null),
+    [testPlan]
+  );
+
+  const points = useMemo(() => aggregateMedianTimings(samples), [samples]);
+
+  const unified = useMemo(
+    () =>
+      computeUnifiedTleAnalysis({
+        points,
+        maxN: maxConstraintN,
+        timeLimitSec,
+        language,
+        constraintsText,
+        measuredMaxStressResult: maxStressResult,
+        aiAnalysis,
+      }),
+    [points, maxConstraintN, timeLimitSec, language, constraintsText, maxStressResult, aiAnalysis]
+  );
+
+  const sliderEstimate = useMemo(() => {
+    if (sliderN === maxConstraintN) return unified.extrapolatedMaxMs;
+    const sliderAnalysis = computeUnifiedTleAnalysis({
+      points,
+      maxN: sliderN,
+      timeLimitSec,
+      language,
+      constraintsText,
+      measuredMaxStressResult: null,
+      aiAnalysis,
+    });
+    return sliderAnalysis.extrapolatedMaxMs;
+  }, [sliderN, maxConstraintN, unified.extrapolatedMaxMs, points, timeLimitSec, language, constraintsText, aiAnalysis]);
 
   const runBenchmark = async () => {
     if (!isDriverReady) {
@@ -76,7 +149,7 @@ export function SpeedLabPanel({
 
     if (!testPlan || !testPlan.supported || !testPlan.sizeParam) {
       setError(
-        'No valid test generator and size parameter are available for this problem yet. Run "Break it" first to build a validated generator.'
+        'No valid test generator and size parameter are available yet. Run "Break my code" first.'
       );
       return;
     }
@@ -87,46 +160,48 @@ export function SpeedLabPanel({
 
     setIsRunning(true);
     setError(null);
-    setTimings([]);
+    setLocalBench({ source: initialSamples, data: [] });
 
     try {
       const inputs: Array<{ size: number; stdin: string }> = [];
       for (const size of benchSizes) {
-        if (controller.signal.aborted) break;
+        for (let rep = 0; rep < 2; rep++) {
+          if (controller.signal.aborted) break;
+          const seed = 700 + size * 10 + rep;
+          const gen = await runGeneratorInWorker(
+            pyodideRunner,
+            testPlan.generatorCode,
+            seed,
+            size,
+            'random',
+            controller.signal
+          );
+          if (controller.signal.aborted || gen.cancelled) return;
+          if (gen.error || gen.inputText === null) {
+            setError(gen.error || `Failed to generate benchmark input at size=${size}`);
+            return;
+          }
 
-        const gen = await runGeneratorInWorker(
-          pyodideRunner,
-          testPlan.generatorCode,
-          42 + size,
-          size,
-          'random',
-          controller.signal
-        );
-        if (controller.signal.aborted || gen.cancelled) return;
-        if (gen.error || gen.inputText === null) {
-          setError(gen.error || `Failed to generate benchmark input at size=${size}`);
-          return;
+          const val = await runValidatorInWorker(
+            pyodideRunner,
+            testPlan.validatorCode,
+            gen.inputText,
+            controller.signal
+          );
+          if (controller.signal.aborted || val.cancelled) return;
+          if (!val.valid) {
+            setError(`Generated benchmark input at size=${size} failed validation: ${val.reason}`);
+            return;
+          }
+
+          inputs.push({ size, stdin: gen.inputText });
         }
-
-        const val = await runValidatorInWorker(
-          pyodideRunner,
-          testPlan.validatorCode,
-          gen.inputText,
-          controller.signal
-        );
-        if (controller.signal.aborted || val.cancelled) return;
-        if (!val.valid) {
-          setError(`Generated benchmark input at size=${size} failed validation: ${val.reason}`);
-          return;
-        }
-
-        inputs.push({ size, stdin: gen.inputText });
       }
 
       if (controller.signal.aborted || inputs.length === 0) return;
 
+      const measured: TimingSample[] = [];
       if (language === 'python') {
-        const results: TimingPoint[] = [];
         for (const item of inputs) {
           if (controller.signal.aborted) break;
           const res = await pyodideRunner.run(
@@ -140,8 +215,8 @@ export function SpeedLabPanel({
             setError(`Failed at size=${item.size}: ${res.error}`);
             break;
           }
-          results.push({ n: item.size, durationMs: res.durationMs });
-          setTimings([...results]);
+          measured.push({ n: item.size, durationMs: res.durationMs });
+          setLocalBench({ source: initialSamples, data: [...measured] });
         }
       } else {
         const batchResults = await judge0Runner.runBatch(
@@ -152,7 +227,6 @@ export function SpeedLabPanel({
           controller.signal
         );
         onQuotaUpdate?.();
-        const points: TimingPoint[] = [];
         for (let idx = 0; idx < batchResults.length; idx++) {
           const r = batchResults[idx];
           if (r.cancelled) break;
@@ -160,9 +234,14 @@ export function SpeedLabPanel({
             setError(`Failed at size=${inputs[idx].size}: ${r.error}`);
             break;
           }
-          points.push({ n: inputs[idx].size, durationMs: r.durationMs });
+          measured.push({ n: inputs[idx].size, durationMs: r.durationMs });
         }
-        setTimings(points);
+        setLocalBench({ source: initialSamples, data: measured });
+      }
+
+      if (measured.length > 0) {
+        onSamplesChange?.(measured);
+        onRequestAiAnalysis?.(aggregateMedianTimings(measured));
       }
     } catch (err) {
       if (err instanceof Judge0QuotaError || err instanceof Judge0ServiceError) {
@@ -186,41 +265,21 @@ export function SpeedLabPanel({
     setIsRunning(false);
   };
 
-  const { estimatedMs, verdict, verdictClass } = useMemo(() => {
-    if (timings.length < 2) {
-      return {
-        estimatedMs: null,
-        verdict: 'Run benchmark to estimate',
-        verdictClass: 'verdict-unknown',
-      };
-    }
-
-    const first = timings[0];
-    const last = timings[timings.length - 1];
-    const ratioN = Math.max(1.1, last.n / Math.max(1, first.n));
-    const ratioT = Math.max(1, last.durationMs) / Math.max(1, first.durationMs);
-    const exponent = Math.max(0.5, Math.min(2.5, Math.log(ratioT) / Math.log(ratioN)));
-
-    const rawEst = last.durationMs * Math.pow(sliderN / last.n, exponent);
-    const estMs = Math.round(rawEst);
-    const limitMs = timeLimitSec * 1000;
-
-    if (estMs < limitMs * 0.5) {
-      return { estimatedMs: estMs, verdict: 'Likely Passes', verdictClass: 'verdict-pass' };
-    }
-    if (estMs < limitMs * 1.5) {
-      return { estimatedMs: estMs, verdict: 'Risky', verdictClass: 'verdict-risky' };
-    }
-    return { estimatedMs: estMs, verdict: 'Likely TLE', verdictClass: 'verdict-fail' };
-  }, [timings, sliderN, timeLimitSec]);
+  const badge = tleRiskBadge(unified.finalVerdict);
+  const limitMs = Math.round(timeLimitSec * 1000);
+  const maxY = Math.max(
+    limitMs * 1.15,
+    ...points.map((p) => p.durationMs * 1.15),
+    100
+  );
 
   return (
-    <div className="speed-lab-grid">
+    <section className="speed-lab-grid" aria-label="Time and space complexity analysis">
       <div className="setup-card">
         <div className="card-header">
           <span className="section-pill">
             <Gauge size={14} />
-            SPEED LAB ({language === 'python' ? 'BROWSER PYTHON' : `${language.toUpperCase()} VIA SERVER JUDGE`})
+            RUNTIME GRAPH ({language === 'python' ? 'BROWSER PYTHON' : `${language.toUpperCase()} VIA SERVER JUDGE`})
           </span>
           {!isRunning ? (
             <button
@@ -228,7 +287,7 @@ export function SpeedLabPanel({
               className="btn btn-secondary"
               onClick={runBenchmark}
             >
-              <Play size={15} /> Run Benchmark
+              <Play size={15} /> {points.length > 0 ? 'Re-run Benchmark' : 'Run Benchmark'}
             </button>
           ) : (
             <button type="button" className="btn btn-coral" onClick={handleStopBenchmark}>
@@ -238,11 +297,18 @@ export function SpeedLabPanel({
         </div>
 
         <div className="card-body">
-          <p className="muted" style={{ margin: 0, fontSize: '0.85rem' }}>
+          <p className="muted" style={{ margin: 0, fontSize: '0.84rem' }}>
             {language === 'python'
-              ? 'Note: Browser Python (Pyodide) is slower than a real judge. Use the curve shape and verdict as a guide.'
-              : 'Measured on the server judge across validated input sizes.'}
+              ? 'Median runtime across repeated doubling sizes in browser Python (Pyodide). Curve shape reflects growth rate.'
+              : 'Median runtime measured on the server judge across repeated validated doubling sizes.'}
           </p>
+
+          {benchmarkNote && (
+            <div className="banner-warning" role="status">
+              <AlertTriangle size={15} />
+              <span>{benchmarkNote}</span>
+            </div>
+          )}
 
           {error && (
             <div className="banner-error" role="alert">
@@ -252,18 +318,33 @@ export function SpeedLabPanel({
           )}
 
           <div style={{ width: '100%', height: 260 }}>
-            {timings.length > 0 ? (
+            {points.length > 0 ? (
               <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={timings}>
+                <LineChart data={points} margin={{ top: 10, right: 16, left: 4, bottom: 4 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#d4d4d8" />
                   <XAxis dataKey="n" stroke="#171717" fontSize={12} />
-                  <YAxis stroke="#171717" fontSize={12} unit=" ms" />
+                  <YAxis stroke="#171717" fontSize={12} unit=" ms" domain={[0, Math.ceil(maxY)]} />
                   <Tooltip
+                    formatter={(val: unknown) => [`${val} ms`, 'Median runtime']}
+                    labelFormatter={(n: unknown) => `Size = ${n}`}
                     contentStyle={{
                       background: '#ffffff',
                       border: '2px solid #171717',
                       borderRadius: 10,
                       boxShadow: '3px 3px 0px #171717',
+                    }}
+                  />
+                  <ReferenceLine
+                    y={limitMs}
+                    stroke="#ff665a"
+                    strokeWidth={2}
+                    strokeDasharray="6 4"
+                    label={{
+                      value: `Limit (${limitMs} ms)`,
+                      fill: '#171717',
+                      fontSize: 11,
+                      fontWeight: 700,
+                      position: 'insideTopRight',
                     }}
                   />
                   <Line
@@ -277,51 +358,130 @@ export function SpeedLabPanel({
               </ResponsiveContainer>
             ) : (
               <div className="loading-box" style={{ height: '100%', justifyContent: 'center' }}>
-                Click “Run Benchmark” to measure runtime across validated input sizes.
+                Click &ldquo;Run Benchmark&rdquo; to measure runtime across doubling input sizes.
               </div>
             )}
           </div>
+
+          {unified.modelFits.length > 0 && (
+            <div className="complexity-fits-row">
+              <span className="detect-pill">
+                Empirical fit: {unified.bestFitModel ?? 'Insufficient spread'} (confidence: {unified.empiricalConfidence})
+              </span>
+              {unified.modelFits.slice(0, 4).map((fit) => (
+                <span key={fit.id} className="detect-pill">
+                  {fit.id} @ max: {fit.predictedMaxMs !== null ? `${fit.predictedMaxMs.toLocaleString()} ms` : 'overflow'}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 
       <div className="setup-card">
         <div className="card-header">
-          <span className="section-pill">EXTRAPOLATE TO MAX CONSTRAINTS</span>
+          <span className="section-pill">
+            <Cpu size={14} />
+            COMPLEXITY &amp; TLE VERDICT
+          </span>
+          <span className={`verdict-pill ${badge.cls}`}>
+            {badge.label} (confidence: {unified.finalConfidence})
+          </span>
         </div>
+
         <div className="card-body">
+          <p style={{ margin: 0, fontWeight: 700, fontSize: '0.92rem' }}>
+            {unified.summary}
+          </p>
+
+          {unified.signalsDisagree && unified.disagreementReason && (
+            <div className="banner-warning" role="status">
+              <AlertTriangle size={15} />
+              <span>
+                <strong>Signals disagree:</strong> {unified.disagreementReason}
+              </span>
+            </div>
+          )}
+
+          {unified.multipleSizeVariables.length >= 2 && (
+            <div className="banner-warning" role="status">
+              <AlertTriangle size={15} />
+              <span>
+                Multiple size variables detected ({unified.multipleSizeVariables.join(', ')}). Runtime measurements scale the primary size variable.
+              </span>
+            </div>
+          )}
+
+          <div className="coach-card" style={{ boxShadow: 'none' }}>
+            <div className="card-header">
+              <span>AI Code Complexity</span>
+              {aiAnalysisLoading ? (
+                <span className="timing">
+                  <Loader2 size={13} className="spin" /> Analyzing…
+                </span>
+              ) : aiAnalysis?.confidence ? (
+                <span className="timing">confidence: {aiAnalysis.confidence}</span>
+              ) : null}
+            </div>
+            <div className="coach-card-body">
+              {aiAnalysis ? (
+                <>
+                  <div className="analysis-meta">
+                    {aiAnalysis.time_complexity && <span>Time: {aiAnalysis.time_complexity}</span>}
+                    {aiAnalysis.space_complexity && <span>Space: {aiAnalysis.space_complexity}</span>}
+                    {aiAnalysis.lines?.length > 0 && (
+                      <span>Dominant lines: {aiAnalysis.lines.join(', ')}</span>
+                    )}
+                  </div>
+                  {aiAnalysis.message && <p style={{ marginTop: 8 }}>{aiAnalysis.message}</p>}
+                </>
+              ) : aiAnalysisError ? (
+                <p className="muted" style={{ margin: 0 }}>
+                  AI complexity estimate unavailable ({aiAnalysisError}). Showing empirical timing analysis only.
+                </p>
+              ) : (
+                <p className="muted" style={{ margin: 0 }}>
+                  Complexity estimate runs automatically after test execution.
+                </p>
+              )}
+            </div>
+          </div>
+
           <label className="field-label">
-            Input Size {testPlan?.sizeParam?.name ?? 'n'} = {sliderN.toLocaleString()} (max{' '}
+            Explore size {testPlan?.sizeParam?.name ?? 'n'} = {sliderN.toLocaleString()} (max{' '}
             {maxConstraintN.toLocaleString()})
             <input
               type="range"
-              min={10}
+              min={Math.min(10, maxConstraintN)}
               max={maxConstraintN}
               step={Math.max(1, Math.floor(maxConstraintN / 100))}
               value={Math.min(sliderN, maxConstraintN)}
-              onChange={(e) => setSliderN(Number(e.target.value))}
+              onChange={(e) =>
+                setCustomSlider({ forMax: maxConstraintN, value: Number(e.target.value) })
+              }
             />
           </label>
 
           <div className="verdict-summary-box">
             <div>
               <div className="muted" style={{ fontSize: '0.8rem' }}>
-                Estimated Time
+                Extrapolated Time ({sliderN.toLocaleString()})
               </div>
-              <div style={{ fontSize: '1.4rem', fontWeight: 700 }}>
-                {estimatedMs !== null ? `${estimatedMs.toLocaleString()} ms` : '—'}
+              <div style={{ fontSize: '1.3rem', fontWeight: 700 }}>
+                {sliderEstimate !== null ? `${sliderEstimate.toLocaleString()} ms` : '—'}
               </div>
             </div>
             <div>
               <div className="muted" style={{ fontSize: '0.8rem' }}>
-                Time Limit: {timeLimitSec}s
+                Time Limit: {timeLimitSec}s ({limitMs.toLocaleString()} ms)
               </div>
-              <div className={`verdict-pill ${verdictClass}`} style={{ marginTop: 4 }}>
-                {verdict}
+              <div className={`verdict-pill ${badge.cls}`} style={{ marginTop: 4 }}>
+                {badge.label}
               </div>
             </div>
           </div>
         </div>
       </div>
-    </div>
+    </section>
   );
 }

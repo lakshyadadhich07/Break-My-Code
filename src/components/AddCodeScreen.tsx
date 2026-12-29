@@ -19,6 +19,10 @@ import {
   extractMethodSignature,
 } from '../lib/codeStyle';
 import {
+  canConfirmQuestionRules,
+  updateConfirmedQuestionField,
+} from '../lib/questionExtractor';
+import {
   LANGUAGE_OPTIONS,
   type ProblemInputState,
   type ReferenceMode,
@@ -538,6 +542,7 @@ export function AddCodeScreen({
                         ...input,
                         questionText: e.target.value,
                         questionConfirmed: false,
+                        ambiguitiesResolved: false,
                         demoTestPlan: null,
                       });
                     }}
@@ -594,13 +599,30 @@ export function AddCodeScreen({
                     {input.ambiguities.length > 0 && (
                       <div className="banner-warning" role="alert">
                         <AlertTriangle size={15} />
-                        <div>
-                          <strong>Clarify unclear constraints:</strong>
-                          <ul className="ambiguity-list">
-                            {input.ambiguities.map((item, idx) => (
-                              <li key={idx}>{item}</li>
-                            ))}
-                          </ul>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                          <div>
+                            <strong>Clarify unclear constraints:</strong>
+                            <ul className="ambiguity-list">
+                              {input.ambiguities.map((item, idx) => (
+                                <li key={idx}>{item}</li>
+                              ))}
+                            </ul>
+                          </div>
+                          <label className="checkbox-label">
+                            <input
+                              type="checkbox"
+                              checked={input.ambiguitiesResolved}
+                              onChange={(e) => {
+                                onInvalidatePlan();
+                                onChange(
+                                  updateConfirmedQuestionField(input, {
+                                    ambiguitiesResolved: e.target.checked,
+                                  })
+                                );
+                              }}
+                            />
+                            I updated the rules below to resolve these ambiguities
+                          </label>
                         </div>
                       </div>
                     )}
@@ -615,11 +637,11 @@ export function AddCodeScreen({
                         value={input.inputFormatAndConstraints}
                         onChange={(e) => {
                           onInvalidatePlan();
-                          onChange({
-                            ...input,
-                            inputFormatAndConstraints: e.target.value,
-                            questionConfirmed: true,
-                          });
+                          onChange(
+                            updateConfirmedQuestionField(input, {
+                              inputFormatAndConstraints: e.target.value,
+                            })
+                          );
                         }}
                       />
                       <p className="field-help">
@@ -637,11 +659,11 @@ export function AddCodeScreen({
                         value={input.outputFormat}
                         onChange={(e) => {
                           onInvalidatePlan();
-                          onChange({
-                            ...input,
-                            outputFormat: e.target.value,
-                            questionConfirmed: true,
-                          });
+                          onChange(
+                            updateConfirmedQuestionField(input, {
+                              outputFormat: e.target.value,
+                            })
+                          );
                         }}
                       />
                       <p className="field-help">
@@ -662,12 +684,12 @@ export function AddCodeScreen({
                         value={input.timeLimitSec}
                         onChange={(e) => {
                           const parsed = Number(e.target.value);
-                          onChange({
-                            ...input,
-                            timeLimitSec:
-                              Number.isFinite(parsed) && parsed > 0 ? parsed : 1,
-                            questionConfirmed: true,
-                          });
+                          onChange(
+                            updateConfirmedQuestionField(input, {
+                              timeLimitSec:
+                                Number.isFinite(parsed) && parsed > 0 ? parsed : 1,
+                            })
+                          );
                         }}
                       />
                       <p className="field-help">
@@ -685,12 +707,12 @@ export function AddCodeScreen({
                           className="chip-btn"
                           onClick={() => {
                             onInvalidatePlan();
-                            onChange({
-                              ...input,
-                              examples: [...input.examples, { input: '', output: '' }],
-                              examplesDetected: true,
-                              questionConfirmed: true,
-                            });
+                            onChange(
+                              updateConfirmedQuestionField(input, {
+                                examples: [...input.examples, { input: '', output: '' }],
+                                examplesDetected: true,
+                              })
+                            );
                           }}
                         >
                           <Plus size={12} /> Add example
@@ -716,12 +738,12 @@ export function AddCodeScreen({
                                     const nextExamples = input.examples.filter(
                                       (_, idx) => idx !== exIdx
                                     );
-                                    onChange({
-                                      ...input,
-                                      examples: nextExamples,
-                                      examplesDetected: nextExamples.length > 0,
-                                      questionConfirmed: true,
-                                    });
+                                    onChange(
+                                      updateConfirmedQuestionField(input, {
+                                        examples: nextExamples,
+                                        examplesDetected: nextExamples.length > 0,
+                                      })
+                                    );
                                   }}
                                 >
                                   <Trash2 size={13} />
@@ -740,11 +762,11 @@ export function AddCodeScreen({
                                           ? { ...item, input: e.target.value }
                                           : item
                                       );
-                                      onChange({
-                                        ...input,
-                                        examples: nextExamples,
-                                        questionConfirmed: true,
-                                      });
+                                      onChange(
+                                        updateConfirmedQuestionField(input, {
+                                          examples: nextExamples,
+                                        })
+                                      );
                                     }}
                                   />
                                 </label>
@@ -760,11 +782,11 @@ export function AddCodeScreen({
                                           ? { ...item, output: e.target.value }
                                           : item
                                       );
-                                      onChange({
-                                        ...input,
-                                        examples: nextExamples,
-                                        questionConfirmed: true,
-                                      });
+                                      onChange(
+                                        updateConfirmedQuestionField(input, {
+                                          examples: nextExamples,
+                                        })
+                                      );
                                     }}
                                   />
                                 </label>
@@ -779,8 +801,13 @@ export function AddCodeScreen({
                       <button
                         type="button"
                         className="btn btn-secondary"
+                        disabled={!canConfirmQuestionRules(input)}
                         onClick={() =>
-                          onChange({ ...input, questionConfirmed: true })
+                          onChange(
+                            updateConfirmedQuestionField(input, {
+                              questionConfirmed: true,
+                            })
+                          )
                         }
                       >
                         <CheckCircle2 size={15} />
