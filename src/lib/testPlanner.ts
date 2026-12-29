@@ -1,11 +1,17 @@
-import type { CodeStyle, MethodSignature } from './codeStyle';
-import type { PyodideRunner } from './pyodideRunner';
-import type { ReferenceMode, SizeParamSpec, TestPlan, TestProfile } from './types';
+import type { CodeStyle, MethodSignature } from './codeStyle.ts';
+import type {
+  QuestionExample,
+  ReferenceMode,
+  RunResult,
+  SizeParamSpec,
+  TestPlan,
+  TestProfile,
+} from './types.ts';
 
 export interface GeneratedTestCase {
   id: string;
   label: string;
-  kind: 'edge' | 'random';
+  kind: 'edge' | 'random' | 'stress';
   profile: TestProfile;
   seed: number;
   stdin: string;
@@ -20,6 +26,8 @@ export interface PlanTestsRequest {
   correctStyle: CodeStyle;
   methodSignature: MethodSignature | null;
   questionText?: string;
+  examples?: QuestionExample[];
+  previousFailureFeedback?: string;
 }
 
 const VALID_PROFILES = new Set<TestProfile>([
@@ -145,7 +153,14 @@ export async function requestTestPlan(
   return validateTestPlan(data);
 }
 
-export type PythonExecRunner = Pick<PyodideRunner, 'run'>;
+export interface PythonExecRunner {
+  run: (
+    code: string,
+    stdin: string,
+    timeoutMs?: number,
+    signal?: AbortSignal
+  ) => Promise<RunResult>;
+}
 
 export async function runGeneratorInWorker(
   runner: PythonExecRunner,
@@ -402,4 +417,62 @@ export async function generateValidatedSuite(
   }
 
   return { cases, rejectedCount, error: null };
+}
+
+/**
+ * Generate validated maximum-constraint stress cases to test student runtime/TLE
+ * and crashes without running a slow brute-force reference on large inputs.
+ */
+export async function generateMaxStressCases(
+  runner: PythonExecRunner,
+  plan: TestPlan,
+  baseSeed = 501,
+  count = 1,
+  signal?: AbortSignal
+): Promise<{ cases: GeneratedTestCase[]; error: string | null; cancelled?: boolean }> {
+  if (!plan.supported || !plan.sizeParam || plan.sizeParam.max <= 100) {
+    return { cases: [], error: null };
+  }
+
+  const maxSize = Math.min(plan.sizeParam.max, 200_000);
+  const cases: GeneratedTestCase[] = [];
+
+  for (let i = 0; i < count; i++) {
+    if (signal?.aborted) {
+      return { cases, error: 'Cancelled', cancelled: true };
+    }
+    const seed = baseSeed + i;
+    const gen = await runGeneratorInWorker(
+      runner,
+      plan.generatorCode,
+      seed,
+      maxSize,
+      'max',
+      signal
+    );
+    if (gen.cancelled) return { cases, error: 'Cancelled', cancelled: true };
+    if (gen.error || gen.inputText === null || gen.inputText.length > 2_400_000) {
+      continue;
+    }
+
+    const val = await runValidatorInWorker(
+      runner,
+      plan.validatorCode,
+      gen.inputText,
+      signal
+    );
+    if (val.cancelled) return { cases, error: 'Cancelled', cancelled: true };
+    if (!val.error && val.valid) {
+      cases.push({
+        id: `stress-max-${i}`,
+        label: `Max stress (${plan.sizeParam.name}=${maxSize})`,
+        kind: 'stress',
+        profile: 'max',
+        seed,
+        stdin: gen.inputText,
+      });
+    }
+  }
+
+  return { cases, error: null };
 }

@@ -1,7 +1,17 @@
+import {
+  type MethodSignature,
+  collectUnsupportedTypes,
+  detectAnyOrderHint,
+  normalizeTypeName,
+} from './codeStyle.ts';
+import type { QuestionExample } from './types.ts';
+
 export interface ExtractedQuestionDetails {
   inputFormatAndConstraints: string;
   outputFormat: string;
   timeLimitSec: number;
+  examples: QuestionExample[];
+  suggestedSignature: MethodSignature | null;
   ambiguities: string[];
   examplesDetected: boolean;
 }
@@ -41,12 +51,70 @@ export function validateExtractedQuestion(raw: unknown): ExtractedQuestionDetail
         .slice(0, 5)
     : [];
 
+  const examples: QuestionExample[] = Array.isArray(obj.examples)
+    ? obj.examples
+        .filter(
+          (ex): ex is Record<string, unknown> =>
+            Boolean(ex) && typeof ex === 'object' && !Array.isArray(ex)
+        )
+        .map((ex) => ({
+          input: cleanString(ex.input),
+          output: cleanString(ex.output),
+        }))
+        .filter((ex) => ex.input.length > 0 || ex.output.length > 0)
+        .slice(0, 6)
+    : [];
+
+  let suggestedSignature: MethodSignature | null = null;
+  if (
+    obj.suggestedSignature &&
+    typeof obj.suggestedSignature === 'object' &&
+    !Array.isArray(obj.suggestedSignature)
+  ) {
+    const s = obj.suggestedSignature as Record<string, unknown>;
+    if (typeof s.methodName === 'string' && s.methodName.trim()) {
+      const params = Array.isArray(s.params)
+        ? s.params
+            .filter(
+              (p): p is Record<string, unknown> =>
+                Boolean(p) && typeof p === 'object'
+            )
+            .map((p) => {
+              const rawType = typeof p.type === 'string' ? p.type.trim() : 'unknown';
+              return {
+                name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : 'arg',
+                type: normalizeTypeName(rawType),
+                rawType,
+              };
+            })
+        : [];
+      const rawReturn =
+        typeof s.returnType === 'string' && s.returnType.trim()
+          ? s.returnType.trim()
+          : 'unknown';
+      const returnType = normalizeTypeName(rawReturn);
+      const anyOrder = Boolean(s.anyOrder) || detectAnyOrderHint(outputFormat);
+      suggestedSignature = {
+        className: 'Solution',
+        methodName: s.methodName.trim(),
+        params,
+        returnType,
+        rawReturnType: rawReturn,
+        inPlaceParamIndex: returnType === 'void' && params.length > 0 ? 0 : null,
+        anyOrder,
+        unsupportedTypes: collectUnsupportedTypes(params, returnType),
+      };
+    }
+  }
+
   return {
     inputFormatAndConstraints,
     outputFormat,
     timeLimitSec: normalizeTimeLimitSec(obj.timeLimitSec),
+    examples,
+    suggestedSignature,
     ambiguities,
-    examplesDetected: Boolean(obj.examplesDetected),
+    examplesDetected: examples.length > 0 || Boolean(obj.examplesDetected),
   };
 }
 

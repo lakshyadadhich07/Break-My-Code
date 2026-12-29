@@ -1,6 +1,8 @@
 // Serverless endpoint to plan test generation, validation, and checking
 // from the problem's input format, output format, constraints, and code styles.
 
+import { fetchWithRetry } from '../src/lib/httpRetry.ts';
+
 const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 const MAX_FIELD_CHARS = 25_000;
 
@@ -27,20 +29,25 @@ Given:
 - mode ("correct_code" or "full_question")
 - studentStyle ("codeforces" or "leetcode"), correctStyle ("codeforces" or "leetcode")
 - optional methodSignature (for LeetCode style)
-- optional questionText (in full_question mode)
+- optional questionText and examples (in full_question mode)
+- optional previousFailureFeedback (when regenerating after a failed example check)
 
 Your job:
 1. Write "generatorCode": Python defining \`def generate(seed: int, size: int, profile: str) -> str:\` using ONLY standard library (\`random.Random(seed)\`, \`json\`, \`math\`).
    - It MUST match \`inputFormatAndConstraints\` (arrays, graphs, trees, grids, strings, queries, multiple variables, etc.). Never force an \`n + integer array\` layout when the problem expects something else!
-   - If both sides are LeetCode style with a \`methodSignature\`, produce one JSON-encoded argument per line matching \`methodSignature.params\` in order (for ListNode/TreeNode use JSON lists like \`[1,2,null,3]\`).
+   - If \`studentStyle\` is "leetcode" and \`methodSignature\` is provided (with NO Codeforces side), produce one JSON-encoded argument per line matching \`methodSignature.params\` in order (for ListNode/TreeNode use JSON lists like \`[1,2,null,3]\`).
    - If either side is Codeforces style, produce the standard competitive-programming stdin format matching \`inputFormatAndConstraints\`.
-   - Respect \`size\` (clamp inside allowed bounds) and \`profile\` ("min", "max", "all_equal", "sorted", "reversed", "zero", "negatives", "duplicates", "extremes", "random"). Keep generated arrays/graphs reasonable in \`generate\` unless profile == "max" (still keep max bounded sensibly when needed, e.g. using \`size\`).
-2. Write "validatorCode": Python defining \`def validate(input_text: str) -> tuple[bool, str]:\` that strictly validates EVERY constraint, token count, and range in \`inputFormatAndConstraints\`. Return \`(True, "ok")\` if valid, \`(False, "reason")\` otherwise.
-3. Return "sizeParam": \`{"name": "n", "min": 1, "max": 200000, "defaultSmall": 12, "defaultStress": 5000}\` for the primary scaling dimension, or \`null\` if there is no variable size dimension.
+   - Respect \`size\` (clamp inside allowed bounds) and \`profile\` ("min", "max", "all_equal", "sorted", "reversed", "zero", "negatives", "duplicates", "extremes", "random"). Keep \`profile == "max"\` scalable with \`size\`.
+2. Write "validatorCode": Python defining \`def validate(input_text: str) -> tuple[bool, str]:\` that strictly validates EVERY constraint, token count, JSON format (when LeetCode), and range in \`inputFormatAndConstraints\`. Return \`(True, "ok")\` if valid, \`(False, "reason")\` otherwise.
+3. Return "sizeParam": \`{"name": "n", "min": 1, "max": 200000, "defaultSmall": 12, "defaultStress": 200000}\` for the primary scaling dimension, or \`null\` if there is no variable size dimension.
 4. Return "allowedProfiles": list of profile strings from ["min","max","all_equal","sorted","reversed","zero","negatives","duplicates","extremes","random"] that are valid under the constraints.
 5. Return "checkerCode": Python defining \`def check(input_text: str, student_stdout: str, reference_stdout: str) -> tuple[bool, str]:\` ONLY when multiple valid answers exist (e.g., "any valid answer", "in any order"); otherwise \`null\`.
-6. Return "bruteForceCode": In "full_question" mode, a clean, obviously-correct brute force program matching the reference style; otherwise \`null\`.
-7. If input format/constraints are too ambiguous or impossible to generate reliably, set \`"supported": false\`, explain why in \`"unsupportedReason"\`, and ask concise clarification questions in \`"ambiguities"\`. NEVER guess an undocumented input format!
+6. Return "bruteForceCode": In "full_question" mode, ALWAYS provide a clean, simple, obviously-correct Python brute force solution:
+   - If \`studentStyle == "leetcode"\` and \`methodSignature\` is provided, write Python \`class Solution:\` defining the exact method signature in \`methodSignature\` (no stdin reading; returning the result or mutating in-place when void). ListNode and TreeNode classes are pre-provided by the harness.
+   - If \`studentStyle == "codeforces"\`, write a full Python script reading \`sys.stdin\` and printing to stdout.
+   - In "correct_code" mode, set \`bruteForceCode\` to \`null\`.
+7. If \`examples\` are given, ensure your \`validatorCode\` accepts the converted examples and your \`bruteForceCode\` produces the exact example outputs.
+8. If input format/constraints are too ambiguous or impossible to generate reliably, set \`"supported": false\`, explain why in \`"unsupportedReason"\`, and ask concise clarification questions in \`"ambiguities"\`. NEVER guess an undocumented input format!
 
 Return ONLY valid JSON matching:
 {
@@ -213,6 +220,21 @@ export default async function handler(req: ReqLike, res: ResLike) {
     });
   }
 
+  const mode = body.mode === 'full_question' ? 'full_question' : 'correct_code';
+  const examples = Array.isArray(body.examples)
+    ? body.examples
+        .filter((e): e is Record<string, unknown> => Boolean(e) && typeof e === 'object')
+        .map((e) => ({
+          input: typeof e.input === 'string' ? e.input.trim().slice(0, 4000) : '',
+          output: typeof e.output === 'string' ? e.output.trim().slice(0, 4000) : '',
+        }))
+        .slice(0, 6)
+    : [];
+  const previousFailureFeedback =
+    typeof body.previousFailureFeedback === 'string'
+      ? body.previousFailureFeedback.trim().slice(0, 2000)
+      : '';
+
   const safePayload = {
     inputFormatAndConstraints,
     outputFormat,
@@ -220,20 +242,29 @@ export default async function handler(req: ReqLike, res: ResLike) {
       typeof body.timeLimitSec === 'number' && Number.isFinite(body.timeLimitSec)
         ? Math.max(0.25, Math.min(30, body.timeLimitSec))
         : 1,
-    mode: body.mode === 'full_question' ? 'full_question' : 'correct_code',
+    mode,
     studentStyle: body.studentStyle === 'leetcode' ? 'leetcode' : 'codeforces',
-    correctStyle: body.correctStyle === 'leetcode' ? 'leetcode' : 'codeforces',
+    correctStyle:
+      mode === 'full_question'
+        ? body.studentStyle === 'leetcode'
+          ? 'leetcode'
+          : 'codeforces'
+        : body.correctStyle === 'leetcode'
+          ? 'leetcode'
+          : 'codeforces',
     methodSignature:
       body.methodSignature && typeof body.methodSignature === 'object' ? body.methodSignature : null,
     questionText:
       typeof body.questionText === 'string' ? body.questionText.trim().slice(0, MAX_FIELD_CHARS) : '',
+    examples: examples.length > 0 ? examples : undefined,
+    previousFailureFeedback: previousFailureFeedback || undefined,
   };
 
   const model = process.env.GEMINI_MODEL?.trim() || DEFAULT_MODEL;
   const userPrompt = `<PROBLEM_DATA>\n${JSON.stringify(safePayload)}\n</PROBLEM_DATA>`;
 
   try {
-    const apiRes = await fetch(
+    const apiRes = await fetchWithRetry(
       `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${apiKey}`,
       {
         method: 'POST',
@@ -245,7 +276,8 @@ export default async function handler(req: ReqLike, res: ResLike) {
             responseMimeType: 'application/json',
           },
         }),
-      }
+      },
+      { maxRetries: 3, baseDelayMs: 600 }
     );
 
     if (!apiRes.ok) {

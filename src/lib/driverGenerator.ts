@@ -1640,11 +1640,14 @@ def __bmc_driver_main():
     raw_stdin = sys.stdin.read()
     args = __bmc_parse_args(raw_stdin, param_types)
 
-    if class_name:
-        target_cls = globals()[class_name]
-        fn = getattr(target_cls(), method_name)
-    else:
+    if class_name and class_name in globals():
+        fn = getattr(globals()[class_name](), method_name)
+    elif method_name in globals():
         fn = globals()[method_name]
+    elif "Solution" in globals() and hasattr(globals()["Solution"], method_name):
+        fn = getattr(globals()["Solution"](), method_name)
+    else:
+        raise NameError(f"Could not find method {method_name}")
 
     ret = fn(*args)
     if return_type == "void":

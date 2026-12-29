@@ -6,7 +6,9 @@ import {
   FileText,
   Info,
   Loader2,
+  Plus,
   Sparkles,
+  Trash2,
   Zap,
 } from 'lucide-react';
 import {
@@ -29,6 +31,7 @@ import {
 interface AddCodeScreenProps {
   input: ProblemInputState;
   onChange: (next: ProblemInputState) => void;
+  onInvalidatePlan: () => void;
   isExtracting: boolean;
   isPlanning: boolean;
   extractError: string | null;
@@ -88,6 +91,7 @@ function deriveActiveSignature(
 export function AddCodeScreen({
   input,
   onChange,
+  onInvalidatePlan,
   isExtracting,
   isPlanning,
   extractError,
@@ -195,6 +199,7 @@ export function AddCodeScreen({
   };
 
   const handleModeChange = (mode: ReferenceMode) => {
+    onInvalidatePlan();
     onChange({
       ...input,
       mode,
@@ -203,6 +208,7 @@ export function AddCodeScreen({
   };
 
   const updateSignature = (nextSig: MethodSignature) => {
+    onInvalidatePlan();
     const normalized: MethodSignature = {
       ...nextSig,
       unsupportedTypes: collectUnsupportedTypes(nextSig.params, nextSig.returnType),
@@ -526,14 +532,15 @@ export function AddCodeScreen({
                     rows={7}
                     aria-describedby="full-question-help"
                     value={input.questionText}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      onInvalidatePlan();
                       onChange({
                         ...input,
                         questionText: e.target.value,
                         questionConfirmed: false,
                         demoTestPlan: null,
-                      })
-                    }
+                      });
+                    }}
                     placeholder="Example: Given an array of n integers (1 <= n <= 2*10^5, -10^4 <= a[i] <= 10^4), find the maximum sum of two elements at distinct indices. Input: Line 1 has n, Line 2 has a[1..n]. Output: Print one integer."
                   />
                   <p id="full-question-help" className="field-help">
@@ -606,13 +613,14 @@ export function AddCodeScreen({
                         id="confirm-input-format"
                         rows={3}
                         value={input.inputFormatAndConstraints}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          onInvalidatePlan();
                           onChange({
                             ...input,
                             inputFormatAndConstraints: e.target.value,
                             questionConfirmed: true,
-                          })
-                        }
+                          });
+                        }}
                       />
                       <p className="field-help">
                         Check or edit the extracted input layout and numeric bounds.
@@ -627,13 +635,14 @@ export function AddCodeScreen({
                         id="confirm-output-format"
                         rows={2}
                         value={input.outputFormat}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          onInvalidatePlan();
                           onChange({
                             ...input,
                             outputFormat: e.target.value,
                             questionConfirmed: true,
-                          })
-                        }
+                          });
+                        }}
                       />
                       <p className="field-help">
                         Check or edit what a valid program output looks like.
@@ -664,6 +673,106 @@ export function AddCodeScreen({
                       <p className="field-help">
                         Defaults to 1 second if the question did not specify one.
                       </p>
+                    </div>
+
+                    <div className="field-group">
+                      <div className="subcard-header-row">
+                        <span className="field-label-inline">
+                          Extracted examples ({input.examples.length})
+                        </span>
+                        <button
+                          type="button"
+                          className="chip-btn"
+                          onClick={() => {
+                            onInvalidatePlan();
+                            onChange({
+                              ...input,
+                              examples: [...input.examples, { input: '', output: '' }],
+                              examplesDetected: true,
+                              questionConfirmed: true,
+                            });
+                          }}
+                        >
+                          <Plus size={12} /> Add example
+                        </button>
+                      </div>
+
+                      {input.examples.length === 0 ? (
+                        <p className="field-help">
+                          No examples found in the question. Without examples, all verdicts will be labeled &ldquo;unverified reference&rdquo;.
+                        </p>
+                      ) : (
+                        <div className="examples-list">
+                          {input.examples.map((ex, exIdx) => (
+                            <div key={exIdx} className="example-pair-box">
+                              <div className="subcard-header-row">
+                                <span className="detect-pill">Example #{exIdx + 1}</span>
+                                <button
+                                  type="button"
+                                  className="icon-btn"
+                                  aria-label={`Remove example ${exIdx + 1}`}
+                                  onClick={() => {
+                                    onInvalidatePlan();
+                                    const nextExamples = input.examples.filter(
+                                      (_, idx) => idx !== exIdx
+                                    );
+                                    onChange({
+                                      ...input,
+                                      examples: nextExamples,
+                                      examplesDetected: nextExamples.length > 0,
+                                      questionConfirmed: true,
+                                    });
+                                  }}
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              </div>
+                              <div className="two-col">
+                                <label className="field-label">
+                                  Example input
+                                  <textarea
+                                    rows={2}
+                                    value={ex.input}
+                                    onChange={(e) => {
+                                      onInvalidatePlan();
+                                      const nextExamples = input.examples.map((item, idx) =>
+                                        idx === exIdx
+                                          ? { ...item, input: e.target.value }
+                                          : item
+                                      );
+                                      onChange({
+                                        ...input,
+                                        examples: nextExamples,
+                                        questionConfirmed: true,
+                                      });
+                                    }}
+                                  />
+                                </label>
+                                <label className="field-label">
+                                  Expected output
+                                  <textarea
+                                    rows={2}
+                                    value={ex.output}
+                                    onChange={(e) => {
+                                      onInvalidatePlan();
+                                      const nextExamples = input.examples.map((item, idx) =>
+                                        idx === exIdx
+                                          ? { ...item, output: e.target.value }
+                                          : item
+                                      );
+                                      onChange({
+                                        ...input,
+                                        examples: nextExamples,
+                                        questionConfirmed: true,
+                                      });
+                                    }}
+                                  />
+                                </label>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
 
                     {!input.questionConfirmed && (

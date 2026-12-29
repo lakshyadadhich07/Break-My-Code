@@ -1,16 +1,7 @@
-export type WorkerStatus = 'idle' | 'loading' | 'ready' | 'error';
+import type { RunResult } from './types.ts';
+export type { RunResult };
 
-export interface RunResult {
-  stdout: string;
-  stderr: string;
-  error: string | null;
-  timedOut: boolean;
-  cancelled?: boolean;
-  compileError?: boolean;
-  memoryLimitExceeded?: boolean;
-  memoryKb?: number | null;
-  durationMs: number;
-}
+export type WorkerStatus = 'idle' | 'loading' | 'ready' | 'error';
 
 export interface WorkerLike {
   onmessage: ((event: MessageEvent) => void) | null;

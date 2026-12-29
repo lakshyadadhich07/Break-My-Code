@@ -1233,6 +1233,22 @@ input[type='range']::-webkit-slider-thumb {
   cursor: pointer;
 }
 
+.examples-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.example-pair-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 2px solid var(--ink);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
 @media (max-width: 640px) {
   .app-shell {
     padding: 12px 12px 32px;

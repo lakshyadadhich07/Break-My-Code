@@ -8,8 +8,9 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
-    "test": "vitest run --exclude api/__tests__/judge0Live.test.ts",
-    "test:judge0": "vitest run api/__tests__/judge0Live.test.ts"
+    "test": "vitest run --exclude api/__tests__/judge0Live.test.ts --exclude api/__tests__/fullQuestionLive.test.ts",
+    "test:judge0": "vitest run api/__tests__/judge0Live.test.ts",
+    "test:live4b": "vitest run api/__tests__/fullQuestionLive.test.ts"
   },
   "dependencies": {
     "@monaco-editor/react": "^4.7.0",

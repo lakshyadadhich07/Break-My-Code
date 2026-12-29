@@ -1,6 +1,8 @@
 // Serverless function for Break My Code AI Coach (Vercel / standard Node req/res)
 // Keeps API key on the server only and enforces per-IP rate limiting.
 
+import { fetchWithRetry } from '../src/lib/httpRetry.ts';
+
 const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 const ALLOWED_MODES = new Set(['hint1', 'hint2', 'hint3', 'solution', 'analysis', 'insights']);
 const MAX_CODE_CHARS = 30_000;
@@ -134,7 +136,7 @@ export default async function handler(req: ReqLike, res: ResLike) {
     const userPrompt = `<DATA>\n${JSON.stringify(sanitizedPayload)}\n</DATA>`;
     const model = process.env.GEMINI_MODEL?.trim() || DEFAULT_MODEL;
 
-    const apiRes = await fetch(
+    const apiRes = await fetchWithRetry(
       `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${apiKey}`,
       {
         method: 'POST',
@@ -146,7 +148,8 @@ export default async function handler(req: ReqLike, res: ResLike) {
             responseMimeType: 'application/json',
           },
         }),
-      }
+      },
+      { maxRetries: 3, baseDelayMs: 600 }
     );
 
     if (!apiRes.ok) {

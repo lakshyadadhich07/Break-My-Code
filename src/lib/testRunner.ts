@@ -1,4 +1,4 @@
-import type { RunResult } from './pyodideRunner';
+import type { RunResult } from './types.ts';
 
 export type CaseVerdictKind =
   | 'pass'

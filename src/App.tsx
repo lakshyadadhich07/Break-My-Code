@@ -50,11 +50,13 @@ import {
   evaluateCaseWithReference,
 } from './lib/testRunner';
 import {
+  generateMaxStressCases,
   generateValidatedSuite,
   requestTestPlan,
   runCheckerInWorker,
   runValidatorInWorker,
 } from './lib/testPlanner';
+import { resolveBruteForceCode, verifyPlanExamples } from './lib/fullQuestion';
 import { extractQuestionDetails } from './lib/questionExtractor';
 import {
   BUGGY_EXAMPLE_STATE,
@@ -84,6 +86,7 @@ const INITIAL_INPUT_STATE: ProblemInputState = {
   inputFormatAndConstraints: '',
   outputFormat: '',
   timeLimitSec: 1,
+  examples: [],
   questionExtracted: false,
   questionConfirmed: false,
   ambiguities: [],
@@ -96,7 +99,7 @@ const INITIAL_INPUT_STATE: ProblemInputState = {
 interface TestTile {
   id: string;
   label: string;
-  kind: 'edge' | 'random';
+  kind: 'edge' | 'random' | 'stress';
   stdin: string;
   status: 'pending' | 'running' | 'pass' | 'fail' | 'empty_output';
 }
@@ -107,6 +110,8 @@ interface AutopsyState {
   refResult: RunResult;
   category: ErrorCategory;
   categoryReason: string;
+  unverifiedReference?: boolean;
+  maxStressOnly?: boolean;
 }
 
 interface ReferenceProblemState {
@@ -160,13 +165,11 @@ function resolveExecutablePrograms(state: ProblemInputState): {
 
   if (state.mode === 'full_question') {
     return {
-      ok: false,
+      ok: true,
       studentExecCode,
       studentLang: state.studentLang,
       refExecCode: '',
-      refLang: state.correctLang,
-      error:
-        'Full-question brute-force comparison will be enabled in Phase 4. Switch to "I have correct code" or click "Try a buggy example".',
+      refLang: 'python',
     };
   }
 
@@ -303,6 +306,8 @@ export function App() {
   const [progressText, setProgressText] = useState<string>('');
   const [runnerNotice, setRunnerNotice] = useState<string | null>(null);
   const [emptyOutputNotice, setEmptyOutputNotice] = useState<string | null>(null);
+  const [unverifiedReference, setUnverifiedReference] = useState<boolean>(false);
+  const [stressNote, setStressNote] = useState<string | null>(null);
   const [quotaStatus, setQuotaStatus] = useState(() => judge0Runner.getQuotaStatus());
 
   const [userResult, setUserResult] = useState<RunResult | null>(null);
@@ -380,6 +385,8 @@ export function App() {
     setProgressText('');
     setRunnerNotice(null);
     setEmptyOutputNotice(null);
+    setUnverifiedReference(false);
+    setStressNote(null);
   };
 
   const handleExtractQuestion = async (stateSnapshot = inputState): Promise<boolean> => {
@@ -388,17 +395,31 @@ export function App() {
     setIsExtracting(true);
     try {
       const extracted = await extractQuestionDetails(stateSnapshot.questionText);
-      setInputState((prev) => ({
-        ...prev,
-        inputFormatAndConstraints: extracted.inputFormatAndConstraints,
-        outputFormat: extracted.outputFormat,
-        timeLimitSec: extracted.timeLimitSec,
-        ambiguities: extracted.ambiguities,
-        examplesDetected: extracted.examplesDetected,
-        questionExtracted: true,
-        questionConfirmed: extracted.ambiguities.length === 0,
-        demoTestPlan: null,
-      }));
+      setActivePlan(null);
+      setInputState((prev) => {
+        const shouldAdoptSig =
+          prev.studentStyle === 'leetcode' &&
+          extracted.suggestedSignature !== null &&
+          (!prev.methodSignature ||
+            prev.methodSignature.params.some((p) => p.type === 'unknown') ||
+            prev.methodSignature.returnType === 'unknown');
+        return {
+          ...prev,
+          inputFormatAndConstraints: extracted.inputFormatAndConstraints,
+          outputFormat: extracted.outputFormat,
+          timeLimitSec: extracted.timeLimitSec,
+          examples: extracted.examples,
+          ambiguities: extracted.ambiguities,
+          examplesDetected: extracted.examplesDetected,
+          methodSignature: shouldAdoptSig
+            ? extracted.suggestedSignature
+            : prev.methodSignature,
+          signatureConfirmed: shouldAdoptSig ? false : prev.signatureConfirmed,
+          questionExtracted: true,
+          questionConfirmed: extracted.ambiguities.length === 0,
+          demoTestPlan: null,
+        };
+      });
       return true;
     } catch (err) {
       setExtractError(
@@ -424,28 +445,38 @@ export function App() {
 
     setIsRunning(true);
 
-    // 1. Obtain validated test plan
+    // 1. Obtain validated test plan (+ example verification in full_question mode)
+    const fetchPlan = async (feedback?: string): Promise<TestPlan> => {
+      return requestTestPlan(
+        {
+          inputFormatAndConstraints: stateToRun.inputFormatAndConstraints,
+          outputFormat: stateToRun.outputFormat,
+          timeLimitSec: stateToRun.timeLimitSec,
+          mode: stateToRun.mode,
+          studentStyle: stateToRun.studentStyle,
+          correctStyle:
+            stateToRun.mode === 'full_question'
+              ? stateToRun.studentStyle
+              : stateToRun.correctStyle,
+          methodSignature: stateToRun.methodSignature,
+          questionText:
+            stateToRun.mode === 'full_question' ? stateToRun.questionText : undefined,
+          examples:
+            stateToRun.mode === 'full_question' ? stateToRun.examples : undefined,
+          previousFailureFeedback: feedback,
+        },
+        signal
+      );
+    };
+
     let plan: TestPlan;
     if (stateToRun.demoTestPlan) {
       plan = stateToRun.demoTestPlan;
     } else {
       setIsPlanning(true);
-      setProgressText('Planning generator and input validator from your constraints…');
+      setProgressText('Planning generator, validator, and reference from your rules…');
       try {
-        plan = await requestTestPlan(
-          {
-            inputFormatAndConstraints: stateToRun.inputFormatAndConstraints,
-            outputFormat: stateToRun.outputFormat,
-            timeLimitSec: stateToRun.timeLimitSec,
-            mode: stateToRun.mode,
-            studentStyle: stateToRun.studentStyle,
-            correctStyle: stateToRun.correctStyle,
-            methodSignature: stateToRun.methodSignature,
-            questionText:
-              stateToRun.mode === 'full_question' ? stateToRun.questionText : undefined,
-          },
-          signal
-        );
+        plan = await fetchPlan();
       } catch (err) {
         if (!signal.aborted) {
           setRunnerNotice(
@@ -482,6 +513,100 @@ export function App() {
       return;
     }
 
+    let finalRefCode = prepared.refExecCode;
+    let isUnverifiedRef = false;
+
+    if (stateToRun.mode === 'full_question') {
+      if (!plan.bruteForceCode) {
+        setRunnerNotice(
+          'Test planner did not provide a Python brute-force solution for this question.'
+        );
+        setProgressText('Stopped: missing brute-force reference.');
+        setIsRunning(false);
+        return;
+      }
+
+      if (stateToRun.examples.length > 0) {
+        setProgressText('Verifying brute force and validator against question examples…');
+        let exCheck = await verifyPlanExamples(
+          pyodideRunner,
+          plan,
+          stateToRun.examples,
+          stateToRun.studentStyle,
+          stateToRun.methodSignature,
+          signal
+        );
+        if (exCheck.cancelled || signal.aborted) {
+          setProgressText('Stopped.');
+          setIsRunning(false);
+          return;
+        }
+        if (!exCheck.ok) {
+          // Trust rule: regenerate once with failure feedback, then stop and explain if still failing.
+          setProgressText('Example check failed — regenerating brute force & validator once…');
+          setIsPlanning(true);
+          try {
+            plan = await fetchPlan(exCheck.details);
+          } catch (err) {
+            setRunnerNotice(
+              `Example verification failed (${exCheck.details}), and regeneration failed (${err instanceof Error ? err.message : 'error'}).`
+            );
+            setProgressText('Stopped: reference failed examples.');
+            setIsPlanning(false);
+            setIsRunning(false);
+            return;
+          } finally {
+            setIsPlanning(false);
+          }
+          if (!plan.supported || !plan.bruteForceCode) {
+            setRunnerNotice(
+              `Example verification failed (${exCheck.details}), and the regenerated plan was incomplete.`
+            );
+            setProgressText('Stopped: reference failed examples.');
+            setIsRunning(false);
+            return;
+          }
+          exCheck = await verifyPlanExamples(
+            pyodideRunner,
+            plan,
+            stateToRun.examples,
+            stateToRun.studentStyle,
+            stateToRun.methodSignature,
+            signal
+          );
+          if (exCheck.cancelled || signal.aborted) {
+            setProgressText('Stopped.');
+            setIsRunning(false);
+            return;
+          }
+          if (!exCheck.ok) {
+            setRunnerNotice(
+              `Reference failed question examples even after regenerating once: ${exCheck.details} Review the extracted examples and constraints.`
+            );
+            setProgressText('Stopped: reference problem on examples.');
+            setIsRunning(false);
+            return;
+          }
+        }
+      } else {
+        isUnverifiedRef = true;
+      }
+
+      const bfResolved = resolveBruteForceCode(
+        plan.bruteForceCode!,
+        stateToRun.studentStyle,
+        stateToRun.methodSignature
+      );
+      if (!bfResolved.ok) {
+        setRunnerNotice(bfResolved.error || 'Could not wrap brute-force reference.');
+        setProgressText('Stopped: brute-force driver error.');
+        setIsRunning(false);
+        return;
+      }
+      finalRefCode = bfResolved.code;
+    }
+
+    setUnverifiedReference(isUnverifiedRef);
     setActivePlan(plan);
 
     try {
@@ -524,7 +649,7 @@ export function App() {
 
       const refCompile = await compileProgram(
         prepared.refLang,
-        prepared.refExecCode,
+        finalRefCode,
         stateToRun.timeLimitSec,
         signal
       );
@@ -633,7 +758,7 @@ export function App() {
         }
         refResults = await runBatchProgram(
           prepared.refLang,
-          prepared.refExecCode,
+          finalRefCode,
           stdins,
           stateToRun.timeLimitSec,
           signal,
@@ -650,6 +775,7 @@ export function App() {
       }
 
       let ordinaryPassedCount = 0;
+      let stoppedOnSmallSuite = false;
 
       for (let i = 0; i < suite.length; i++) {
         if (signal.aborted) break;
@@ -688,7 +814,7 @@ export function App() {
           cmp = await evaluateCaseWithReference(
             (c, input, limitMs, sig) => pyodideRunner.run(c, input, limitMs, sig),
             prepared.studentExecCode,
-            prepared.refExecCode,
+            finalRefCode,
             tc.stdin,
             Math.max(250, Math.round(stateToRun.timeLimitSec * 1000)),
             signal,
@@ -707,6 +833,7 @@ export function App() {
         }
 
         if (cmp.kind === 'empty_output') {
+          stoppedOnSmallSuite = true;
           setTestTiles((prev) =>
             prev.map((t, idx) => (idx === i ? { ...t, status: 'empty_output' } : t))
           );
@@ -717,6 +844,7 @@ export function App() {
         }
 
         if (cmp.kind === 'reference_problem') {
+          stoppedOnSmallSuite = true;
           setTestTiles((prev) =>
             prev.map((t, idx) => (idx === i ? { ...t, status: 'pending' } : t))
           );
@@ -742,6 +870,7 @@ export function App() {
         }
 
         // cmp.kind === 'student_fail'
+        stoppedOnSmallSuite = true;
         setTestTiles((prev) =>
           prev.map((t, idx) => (idx === i ? { ...t, status: 'fail' } : t))
         );
@@ -764,7 +893,7 @@ export function App() {
               const ordCmp = await evaluateCaseWithReference(
                 (c, input, limitMs, sig) => pyodideRunner.run(c, input, limitMs, sig),
                 prepared.studentExecCode,
-                prepared.refExecCode,
+                finalRefCode,
                 suite[j].stdin,
                 Math.max(250, Math.round(stateToRun.timeLimitSec * 1000)),
                 signal,
@@ -832,7 +961,7 @@ export function App() {
               if (signal.aborted || uCandidate.cancelled) return false;
               const rCandidate = await runSingleProgram(
                 prepared.refLang,
-                prepared.refExecCode,
+                finalRefCode,
                 candidateStdin,
                 stateToRun.timeLimitSec,
                 signal
@@ -928,9 +1057,14 @@ export function App() {
           refResult: latestR,
           category: finalClassified.category,
           categoryReason: finalClassified.reason,
+          unverifiedReference: isUnverifiedRef,
         });
         setCustomTestInput(shrinkSmallest);
-        setProgressText('Found smallest valid failing input. Open Understand for report and hints.');
+        setProgressText(
+          isUnverifiedRef
+            ? 'Found smallest valid failing input (unverified reference). Open Understand for report and hints.'
+            : 'Found smallest valid failing input. Open Understand for report and hints.'
+        );
 
         const updatedHistory = saveSession({
           id: `sess-${Date.now()}`,
@@ -939,10 +1073,85 @@ export function App() {
           smallestStdin: shrinkSmallest,
           bugTag: finalClassified.category,
           userCode: stateToRun.studentCode,
-          refCode: stateToRun.correctCode,
+          refCode: finalRefCode,
         });
         setHistory(updatedHistory);
         break;
+      }
+
+      // 5. In full_question mode, run maximum-size stress check on student's code ONLY
+      // (checking time limit & crashes only, never running slow brute force at max constraints).
+      if (
+        !signal.aborted &&
+        !stoppedOnSmallSuite &&
+        stateToRun.mode === 'full_question' &&
+        plan.sizeParam &&
+        plan.sizeParam.max > 100
+      ) {
+          const stressRes = await generateMaxStressCases(pyodideRunner, plan, 501, 1, signal);
+          if (!signal.aborted && !stressRes.cancelled && stressRes.cases.length > 0) {
+            const st = stressRes.cases[0];
+            setTestTiles((prev) => [
+              ...prev,
+              { id: st.id, label: st.label, kind: 'stress', stdin: st.stdin, status: 'running' },
+            ]);
+            setProgressText(`Running ${st.label} (timeout & crash check only)…`);
+            const uStress = await runSingleProgram(
+              prepared.studentLang,
+              prepared.studentExecCode,
+              st.stdin,
+              stateToRun.timeLimitSec,
+              signal
+            );
+            refreshQuota();
+            if (!signal.aborted && !uStress.cancelled) {
+              setStressNote(
+                'Maximum-size test checked for time limit and crashes only (correctness was not checked here because the reference is a slow brute force).'
+              );
+              const stressFailed =
+                Boolean(uStress.error) || uStress.timedOut || Boolean(uStress.memoryLimitExceeded);
+              setTestTiles((prev) =>
+                prev.map((t) =>
+                  t.id === st.id ? { ...t, status: stressFailed ? 'fail' : 'pass' } : t
+                )
+              );
+              if (stressFailed) {
+                const stressCat = classifyErrorCategory({
+                  timedOut: uStress.timedOut,
+                  memoryLimitExceeded: uStress.memoryLimitExceeded,
+                  measuredPeakKb: uStress.memoryKb ?? undefined,
+                  errorText: uStress.error,
+                  stderr: uStress.stderr,
+                });
+                setAutopsy({
+                  smallestStdin: st.stdin,
+                  userResult: uStress,
+                  refResult: {
+                    stdout: '(Not checked — slow brute force skipped at maximum constraints)',
+                    stderr: '',
+                    error: null,
+                    timedOut: false,
+                    durationMs: 0,
+                  },
+                  category: stressCat.category,
+                  categoryReason: `${stressCat.reason} (Max-size stress check — correctness not checked here.)`,
+                  unverifiedReference: isUnverifiedRef,
+                  maxStressOnly: true,
+                });
+                setProgressText(
+                  isUnverifiedRef
+                    ? 'Failed max-size stress check (unverified reference).'
+                    : 'Failed max-size stress check.'
+                );
+              } else {
+                setProgressText(
+                  isUnverifiedRef
+                    ? 'Passed all checks including max-size stress (unverified reference).'
+                    : 'Passed all checks including max-size stress.'
+                );
+              }
+            }
+          }
       }
     } catch (err) {
       refreshQuota();
@@ -1066,6 +1275,29 @@ export function App() {
       return;
     }
 
+    let refExecCode = prepared.refExecCode;
+    let isUnverified = false;
+    if (inputState.mode === 'full_question') {
+      if (!activePlan?.bruteForceCode) {
+        setRunnerNotice(
+          'Click "Break my code" first so the planner generates and verifies the brute-force reference.'
+        );
+        return;
+      }
+      const bfResolved = resolveBruteForceCode(
+        activePlan.bruteForceCode,
+        inputState.studentStyle,
+        inputState.methodSignature
+      );
+      if (!bfResolved.ok) {
+        setRunnerNotice(bfResolved.error || 'Could not wrap brute-force reference.');
+        return;
+      }
+      refExecCode = bfResolved.code;
+      isUnverified = inputState.examples.length === 0;
+    }
+    setUnverifiedReference(isUnverified);
+
     const signal = createRunSignal();
     setIsRunning(true);
     setUserResult(null);
@@ -1087,7 +1319,7 @@ export function App() {
 
       const rRes = await runSingleProgram(
         prepared.refLang,
-        prepared.refExecCode,
+        refExecCode,
         customTestInput,
         inputState.timeLimitSec,
         signal
@@ -1244,6 +1476,7 @@ export function App() {
               setInputValidationError(null);
               setInputState(next);
             }}
+            onInvalidatePlan={() => setActivePlan(null)}
             isExtracting={isExtracting}
             isPlanning={isPlanning}
             extractError={extractError}
@@ -1310,6 +1543,22 @@ export function App() {
                 >
                   Reset run budget
                 </button>
+              </div>
+            )}
+
+            {unverifiedReference && (
+              <div className="banner-warning" role="status">
+                <AlertTriangle size={16} />
+                <span>
+                  <strong>Unverified reference:</strong> No sample examples were included in the question, so the generated brute-force reference could not be checked against known answers.
+                </span>
+              </div>
+            )}
+
+            {stressNote && (
+              <div className="banner-warning" role="status">
+                <AlertTriangle size={16} />
+                <span>{stressNote}</span>
               </div>
             )}
 
@@ -1474,6 +1723,7 @@ export function App() {
                       {singleComparison.kind === 'pass' ? (
                         <>
                           <CheckCircle2 size={15} /> Outputs Match
+                          {unverifiedReference ? ' (unverified reference)' : ''}
                         </>
                       ) : singleComparison.kind === 'empty_output' ? (
                         <>
@@ -1486,6 +1736,7 @@ export function App() {
                       ) : (
                         <>
                           <XCircle size={15} /> Mismatch or Error
+                          {unverifiedReference ? ' (unverified reference)' : ''}
                         </>
                       )}
                     </div>
@@ -1528,10 +1779,18 @@ export function App() {
                 <div className="results-header">
                   <h2>
                     Smallest Failing Case — {ERROR_CATEGORY_LABELS[autopsy.category]}
+                    {autopsy.unverifiedReference ? ' (unverified reference)' : ''}
                   </h2>
-                  <span className="verdict-pill verdict-fail">
-                    {ERROR_CATEGORY_LABELS[autopsy.category]}
-                  </span>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <span className="verdict-pill verdict-fail">
+                      {ERROR_CATEGORY_LABELS[autopsy.category]}
+                    </span>
+                    {autopsy.unverifiedReference && (
+                      <span className="verdict-pill verdict-risky">
+                        unverified reference
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <p className="field-help">{autopsy.categoryReason}</p>
                 <div className="autopsy-input-box">

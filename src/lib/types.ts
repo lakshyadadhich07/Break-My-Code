@@ -1,5 +1,17 @@
 import type { CodeStyle, MethodSignature } from './codeStyle.ts';
 
+export interface RunResult {
+  stdout: string;
+  stderr: string;
+  error: string | null;
+  timedOut: boolean;
+  cancelled?: boolean;
+  compileError?: boolean;
+  memoryLimitExceeded?: boolean;
+  memoryKb?: number | null;
+  durationMs: number;
+}
+
 export type SupportedLanguage = 'python' | 'cpp' | 'java' | 'javascript';
 
 export type ReferenceMode = 'correct_code' | 'full_question';
@@ -52,6 +64,11 @@ export const LANGUAGE_OPTIONS: LanguageOption[] = [
   { id: 'javascript', label: 'JavaScript', monacoId: 'javascript' },
 ];
 
+export interface QuestionExample {
+  input: string;
+  output: string;
+}
+
 export interface ProblemInputState {
   title: string;
   studentCode: string;
@@ -67,6 +84,7 @@ export interface ProblemInputState {
   inputFormatAndConstraints: string;
   outputFormat: string;
   timeLimitSec: number;
+  examples: QuestionExample[];
   questionExtracted: boolean;
   questionConfirmed: boolean;
   ambiguities: string[];
@@ -258,6 +276,7 @@ if __name__ == "__main__":
   outputFormat:
     'Print a single integer: the maximum sum of two distinct-index elements (or a[0] if n = 1).',
   timeLimitSec: 1,
+  examples: [],
   questionExtracted: true,
   questionConfirmed: true,
   ambiguities: [],

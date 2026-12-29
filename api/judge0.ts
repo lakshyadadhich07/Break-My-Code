@@ -58,7 +58,7 @@ const DEFAULT_LANG_IDS: Record<SupportedLanguage, number> = {
 };
 
 const MAX_CODE_CHARS = 60_000;
-const MAX_STDIN_CHARS = 250_000;
+const MAX_STDIN_CHARS = 2_500_000;
 const MAX_BATCH_CASES = 20;
 const POLL_MAX_WAIT_MS = 25_000;
 const ENFORCED_MEMORY_MIN_KB = 524_288; // 512 MB
