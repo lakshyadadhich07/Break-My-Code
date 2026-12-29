@@ -27,7 +27,7 @@ Modes
 - analysis: estimate time and space complexity, name the dominant lines,
   compare against the constraints, and suggest edge cases.
 - insights: using only the past bug tags, describe at most two recurring
-  patterns with their counts and one practice task for each.
+  patterns in "patterns" with their exact counts and one concrete practice task for each.
 
 Return only JSON:
 {
@@ -39,9 +39,18 @@ Return only JSON:
   "lines": [],
   "edge_cases": [],
   "bug_tag": "",
-  "confidence": "low | medium | high"
+  "confidence": "low | medium | high",
+  "patterns": [
+    {
+      "tag": "",
+      "label": "",
+      "count": 0,
+      "evidence": "",
+      "practiceTask": ""
+    }
+  ]
 }
-Use empty values for fields that do not apply to the mode.`;
+Use empty values for fields that do not apply to the mode (empty array [] for "patterns" when mode is not "insights", and at most 2 items when mode is "insights").`;
 
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX = 20;

@@ -39,7 +39,7 @@ import { requestCoach, type CoachMode, type CoachResponse } from './lib/aiCoach'
 import {
   type BugSession,
   loadHistory,
-  saveSession,
+  saveDistinctRunSessions,
   clearHistory,
 } from './lib/history';
 import {
@@ -343,6 +343,7 @@ export function App() {
   const [autopsy, setAutopsy] = useState<AutopsyState | null>(null);
   const [referenceProblem, setReferenceProblem] = useState<ReferenceProblemState | null>(null);
   const [submissionVerdict, setSubmissionVerdict] = useState<SubmissionVerdictState | null>(null);
+  const [runFailingCategories, setRunFailingCategories] = useState<ErrorCategory[]>([]);
   const [timingSamples, setTimingSamples] = useState<TimingSample[]>([]);
   const [benchmarkNote, setBenchmarkNote] = useState<string | null>(null);
   const [maxStressResult, setMaxStressResult] = useState<RunResult | null>(null);
@@ -407,6 +408,7 @@ export function App() {
     setAutopsy(null);
     setReferenceProblem(null);
     setSubmissionVerdict(null);
+    setRunFailingCategories([]);
     setTimingSamples([]);
     setBenchmarkNote(null);
     setMaxStressResult(null);
@@ -762,6 +764,20 @@ export function App() {
           categoryReason: cat.reason,
         };
         setAutopsy(compileAutopsy);
+        setRunFailingCategories(['compile_error']);
+        setHistory(
+          saveDistinctRunSessions([
+            {
+              id: `sess-${Date.now()}-compile_error`,
+              timestamp: Date.now(),
+              problemTitle: stateToRun.title || 'Custom Problem',
+              smallestStdin: compileAutopsy.smallestStdin,
+              bugTag: 'compile_error',
+              userCode: stateToRun.studentCode,
+              refCode: finalRefCode,
+            },
+          ])
+        );
         setSubmissionVerdict({
           headline: 'Your code failed to compile (Compile error).',
           isPass: false,
@@ -1043,6 +1059,12 @@ export function App() {
       let ordinaryPassedCount = 0;
       let failedOnOrdinaryInput = false;
 
+      const runCategories: ErrorCategory[] = [];
+      const distinctCategoryFailures = new Map<
+        ErrorCategory,
+        { stdin: string; userResult: RunResult; refResult: RunResult }
+      >();
+
       let firstExampleFailure: (typeof exampleEvals)[number] | null = null;
       let firstEmptyOutput: { stdin: string; message: string; exampleNum?: number } | null = null;
 
@@ -1057,6 +1079,15 @@ export function App() {
           );
         } else if (ev.kind === 'empty_output') {
           failedCount++;
+          const exCat = classifyErrorCategory({ emptyOutput: true }).category;
+          runCategories.push(exCat);
+          if (!distinctCategoryFailures.has(exCat)) {
+            distinctCategoryFailures.set(exCat, {
+              stdin: ev.stdin,
+              userResult: ev.uRes,
+              refResult: ev.rRes,
+            });
+          }
           if (!firstEmptyOutput) {
             firstEmptyOutput = {
               stdin: ev.stdin,
@@ -1071,6 +1102,23 @@ export function App() {
         } else if (ev.kind === 'student_fail') {
           failedCount++;
           failedOnOrdinaryInput = true;
+          const exCat = classifyErrorCategory({
+            compileError: ev.uRes.compileError,
+            timedOut: ev.uRes.timedOut,
+            memoryLimitExceeded: ev.uRes.memoryLimitExceeded,
+            measuredPeakKb: ev.uRes.memoryKb ?? undefined,
+            errorText: ev.uRes.error,
+            stderr: ev.uRes.stderr,
+            failedOnOrdinaryInput: true,
+          }).category;
+          runCategories.push(exCat);
+          if (!distinctCategoryFailures.has(exCat)) {
+            distinctCategoryFailures.set(exCat, {
+              stdin: ev.stdin,
+              userResult: ev.uRes,
+              refResult: ev.rRes,
+            });
+          }
           if (!firstExampleFailure) firstExampleFailure = ev;
           setTestTiles((prev) =>
             prev.map((t, k) => (k === tileIdx ? { ...t, status: 'fail' } : t))
@@ -1091,6 +1139,12 @@ export function App() {
       } | null = null;
 
       const measuredSamples: TimingSample[] = [];
+      const genEvaluated: Array<{
+        tc: (typeof generatedCases)[number];
+        tileIdx: number;
+        cmp: ReturnType<typeof classifyComparisonResult>;
+      }> = [];
+
       for (let j = 0; j < generatedCases.length; j++) {
         if (signal.aborted) break;
         const tc = generatedCases[j];
@@ -1120,15 +1174,32 @@ export function App() {
                 };
           }
         }
+        genEvaluated.push({ tc, tileIdx, cmp });
+        if (cmp.kind === 'pass' && tc.kind === 'random') {
+          ordinaryPassedCount++;
+        } else if (cmp.kind === 'student_fail' && tc.kind === 'random') {
+          failedOnOrdinaryInput = true;
+        }
+      }
 
+      for (const item of genEvaluated) {
+        const { tc, tileIdx, cmp } = item;
         if (cmp.kind === 'pass') {
           passedCount++;
-          if (tc.kind === 'random') ordinaryPassedCount++;
           setTestTiles((prev) =>
             prev.map((t, k) => (k === tileIdx ? { ...t, status: 'pass' } : t))
           );
         } else if (cmp.kind === 'empty_output') {
           failedCount++;
+          const emptyCat = classifyErrorCategory({ emptyOutput: true }).category;
+          runCategories.push(emptyCat);
+          if (!distinctCategoryFailures.has(emptyCat)) {
+            distinctCategoryFailures.set(emptyCat, {
+              stdin: tc.stdin,
+              userResult: cmp.uRes,
+              refResult: cmp.rRes,
+            });
+          }
           if (!firstEmptyOutput) {
             firstEmptyOutput = {
               stdin: tc.stdin,
@@ -1143,7 +1214,7 @@ export function App() {
             firstReferenceProblem = {
               message: cmp.message ?? 'Working solution failed.',
               stdin: tc.stdin,
-              refResult: rRes,
+              refResult: cmp.rRes,
             };
           }
           setTestTiles((prev) =>
@@ -1152,9 +1223,27 @@ export function App() {
           skippedCount++;
         } else if (cmp.kind === 'student_fail') {
           failedCount++;
-          if (tc.kind === 'random') failedOnOrdinaryInput = true;
+          const caseCat = classifyErrorCategory({
+            compileError: cmp.uRes.compileError,
+            timedOut: cmp.uRes.timedOut,
+            memoryLimitExceeded: cmp.uRes.memoryLimitExceeded,
+            measuredPeakKb: cmp.uRes.memoryKb ?? undefined,
+            errorText: cmp.uRes.error,
+            stderr: cmp.uRes.stderr,
+            failedOnOrdinaryInput: tc.kind === 'random' || failedOnOrdinaryInput,
+            failedOnlyOnBoundary: tc.kind === 'edge' && !failedOnOrdinaryInput,
+            ordinaryInputsPassedCount: ordinaryPassedCount,
+          }).category;
+          runCategories.push(caseCat);
+          if (!distinctCategoryFailures.has(caseCat)) {
+            distinctCategoryFailures.set(caseCat, {
+              stdin: tc.stdin,
+              userResult: cmp.uRes,
+              refResult: cmp.rRes,
+            });
+          }
           if (!firstGeneratedFailure) {
-            firstGeneratedFailure = { tc, uRes, rRes };
+            firstGeneratedFailure = { tc, uRes: cmp.uRes, rRes: cmp.rRes };
           }
           setTestTiles((prev) =>
             prev.map((t, k) => (k === tileIdx ? { ...t, status: 'fail' } : t))
@@ -1217,16 +1306,25 @@ export function App() {
                   errorText: uStress.error,
                   stderr: uStress.stderr,
                 });
+                const stressExpectedStub: RunResult = {
+                  stdout: '(Not checked — reference skipped at maximum constraints)',
+                  stderr: '',
+                  error: null,
+                  timedOut: false,
+                  durationMs: 0,
+                };
+                runCategories.push(stressCat.category);
+                if (!distinctCategoryFailures.has(stressCat.category)) {
+                  distinctCategoryFailures.set(stressCat.category, {
+                    stdin: stressCase.stdin,
+                    userResult: uStress,
+                    refResult: stressExpectedStub,
+                  });
+                }
                 maxStressFailedAutopsy = {
                   smallestStdin: stressCase.stdin,
                   userResult: uStress,
-                  refResult: {
-                    stdout: '(Not checked — reference skipped at maximum constraints)',
-                    stderr: '',
-                    error: null,
-                    timedOut: false,
-                    durationMs: 0,
-                  },
+                  refResult: stressExpectedStub,
                   category: stressCat.category,
                   categoryReason: `${stressCat.reason} (Max-size stress check — correctness not checked here.)`,
                   unverifiedReference: isUnverifiedRef,
@@ -1450,19 +1548,32 @@ export function App() {
         finalAutopsy = maxStressFailedAutopsy;
       }
 
+      setRunFailingCategories(runCategories);
+
       if (finalAutopsy) {
         setAutopsy(finalAutopsy);
         setCustomTestInput(finalAutopsy.smallestStdin);
-        const updatedHistory = saveSession({
-          id: `sess-${Date.now()}`,
-          timestamp: Date.now(),
+        distinctCategoryFailures.set(finalAutopsy.category, {
+          stdin: finalAutopsy.smallestStdin,
+          userResult: finalAutopsy.userResult,
+          refResult: finalAutopsy.refResult,
+        });
+      }
+
+      if (distinctCategoryFailures.size > 0) {
+        const now = Date.now();
+        const sessionsToSave: BugSession[] = Array.from(
+          distinctCategoryFailures.entries()
+        ).map(([cat, sample], idx) => ({
+          id: `sess-${now}-${cat}-${idx}`,
+          timestamp: now + idx,
           problemTitle: stateToRun.title || 'Custom Problem',
-          smallestStdin: finalAutopsy.smallestStdin,
-          bugTag: finalAutopsy.category,
+          smallestStdin: sample.stdin,
+          bugTag: cat,
           userCode: stateToRun.studentCode,
           refCode: finalRefCode,
-        });
-        setHistory(updatedHistory);
+        }));
+        setHistory(saveDistinctRunSessions(sessionsToSave));
       }
 
       if (firstReferenceProblem && !finalAutopsy) {
@@ -2496,6 +2607,7 @@ export function App() {
             />
 
             <PatternsPanel
+              runFailingCategories={runFailingCategories}
               history={history}
               onReopenSession={(s) => {
                 const studentStyle = detectCodeStyle(s.userCode, 'python');

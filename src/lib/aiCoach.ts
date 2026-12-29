@@ -25,6 +25,14 @@ export interface CoachRequest {
 export type TleRisk = 'likely_pass' | 'risky' | 'likely_tle' | 'unknown';
 export type ConfidenceLevel = 'low' | 'medium' | 'high';
 
+export interface InsightPattern {
+  tag: string;
+  label: string;
+  count: number;
+  evidence: string;
+  practiceTask: string;
+}
+
 export interface CoachResponse {
   mode: string;
   message: string;
@@ -35,6 +43,7 @@ export interface CoachResponse {
   edge_cases: string[];
   bug_tag: string;
   confidence: ConfidenceLevel | '';
+  patterns?: InsightPattern[];
 }
 
 function normalizeTleRisk(val: unknown): TleRisk | '' {
@@ -87,5 +96,20 @@ export async function requestCoach(
       : [],
     bug_tag: typeof data.bug_tag === 'string' ? data.bug_tag : '',
     confidence: normalizeConfidence(data.confidence),
+    patterns: Array.isArray(data.patterns)
+      ? data.patterns
+          .filter((p): p is Record<string, unknown> => Boolean(p) && typeof p === 'object')
+          .slice(0, 2)
+          .map((p) => ({
+            tag: typeof p.tag === 'string' ? p.tag : '',
+            label: typeof p.label === 'string' ? p.label : '',
+            count:
+              typeof p.count === 'number' && Number.isFinite(p.count) && p.count >= 0
+                ? Math.round(p.count)
+                : 0,
+            evidence: typeof p.evidence === 'string' ? p.evidence : '',
+            practiceTask: typeof p.practiceTask === 'string' ? p.practiceTask : '',
+          }))
+      : [],
   };
 }
