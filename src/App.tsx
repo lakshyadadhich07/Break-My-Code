@@ -1,5 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
-import Editor from '@monaco-editor/react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   Play,
@@ -8,138 +7,125 @@ import {
   XCircle,
   Loader2,
   AlertTriangle,
-  Sliders,
-  Code2,
-  RefreshCw,
   Zap,
   Shrink,
   Lightbulb,
   Cpu,
-  Gauge,
-  History,
-  BookmarkPlus,
   RotateCcw,
+  ArrowRight,
+  ArrowLeft,
 } from 'lucide-react';
 import { pyodideRunner, type RunResult, type WorkerStatus } from './lib/pyodideRunner';
 import {
   type ConstraintSchema,
-  type ProblemSetup,
   generateInputFromSchema,
   generateTestSuite,
+  parseConstraintsHeuristic,
 } from './lib/schema';
 import { shrinkFailingInput, type ShrinkStep } from './lib/shrinker';
 import { requestCoach, type CoachMode, type CoachResponse } from './lib/aiCoach';
 import {
   type BugSession,
-  type BugTag,
   loadHistory,
   saveSession,
   clearHistory,
 } from './lib/history';
-import { SetupPanel } from './components/SetupPanel';
+import {
+  classifyComparisonResult,
+  evaluateCaseWithReference,
+} from './lib/testRunner';
+import { extractQuestionDetails } from './lib/questionExtractor';
+import {
+  BUGGY_EXAMPLE_STATE,
+  type ProblemInputState,
+  type WorkflowStep,
+  getLanguageLabel,
+  getStarterCode,
+} from './lib/types';
+import { AddCodeScreen } from './components/AddCodeScreen';
 import { SpeedLabPanel } from './components/SpeedLabPanel';
 import { PatternsPanel } from './components/PatternsPanel';
 import './App.css';
 
-const DEFAULT_USER_CODE = `# Your solution (reads from stdin)
-import sys
+const INTERNAL_GENERATOR_SEED = 42;
 
-def solve():
-    data = sys.stdin.read().strip().split()
-    if not data:
-        return
-    n = int(data[0])
-    nums = list(map(int, data[1:1+n]))
-    # Buggy: assumes at least 2 elements and fails on n=1
-    nums.sort()
-    print(nums[-1] + nums[-2])
-
-if __name__ == "__main__":
-    solve()
-`;
-
-const DEFAULT_REF_CODE = `# Reference solution (slow but correct)
-import sys
-
-def solve():
-    data = sys.stdin.read().strip().split()
-    if not data:
-        return
-    n = int(data[0])
-    nums = list(map(int, data[1:1+n]))
-    if n < 2:
-        print(nums[0] if n == 1 else 0)
-        return
-    best = None
-    for i in range(n):
-        for j in range(i + 1, n):
-            s = nums[i] + nums[j]
-            if best is None or s > best:
-                best = s
-    print(best)
-
-if __name__ == "__main__":
-    solve()
-`;
-
-const DEFAULT_PROBLEM: ProblemSetup = {
-  title: 'Maximum Pair Sum',
-  statement:
-    'Given an array of n integers, find the maximum possible sum of two elements at distinct indices (or the single element if n = 1).',
-  constraintsText: '1 <= n <= 10^5\n-10^9 <= a[i] <= 10^9',
-  sampleInput: '4\n1 5 3 2',
-  sampleOutput: '8',
-  timeLimitSec: 2,
+const INITIAL_INPUT_STATE: ProblemInputState = {
+  title: 'Custom Problem',
+  studentCode: getStarterCode('python', 'student'),
+  studentLang: 'python',
+  mode: 'correct_code',
+  correctCode: getStarterCode('python', 'correct'),
+  correctLang: 'python',
+  questionText: '',
+  inputFormatAndConstraints: '',
+  outputFormat: '',
+  timeLimitSec: 1,
+  questionExtracted: false,
+  questionConfirmed: false,
+  ambiguities: [],
+  examplesDetected: false,
 };
-
-const DEFAULT_SCHEMA: ConstraintSchema = {
-  fields: [
-    {
-      id: 'arr-1',
-      name: 'nums',
-      type: 'array',
-      lengthMin: 1,
-      lengthMax: 20,
-      valMin: -20,
-      valMax: 20,
-      includeNPrefix: true,
-      allowDuplicates: true,
-    },
-  ],
-};
-
-type Tab = 'setup' | 'arena' | 'speed' | 'patterns';
 
 interface TestTile {
   id: string;
   label: string;
   kind: 'edge' | 'random';
-  seed: number;
   stdin: string;
   status: 'pending' | 'running' | 'pass' | 'fail';
 }
 
 interface AutopsyState {
-  seed: number;
   smallestStdin: string;
   userResult: RunResult;
   refResult: RunResult;
+  inferredCategory: 'boundary' | 'off by one';
 }
 
+interface ReferenceProblemState {
+  message: string;
+  stdin: string;
+  refResult: RunResult;
+}
+
+function buildInternalSchema(constraintsText: string): ConstraintSchema {
+  const parsed = parseConstraintsHeuristic(constraintsText);
+  return {
+    fields: [
+      {
+        id: 'arr-1',
+        name: 'nums',
+        type: 'array',
+        lengthMin: parsed.lengthMin ?? 1,
+        lengthMax: parsed.lengthMax ?? 20,
+        valMin: parsed.valMin ?? -20,
+        valMax: parsed.valMax ?? 20,
+        includeNPrefix: true,
+        allowDuplicates: true,
+      },
+    ],
+  };
+}
+
+const STEPS: Array<{ id: WorkflowStep; num: string; label: string }> = [
+  { id: 'add_code', num: '1', label: 'Add code' },
+  { id: 'break_it', num: '2', label: 'Break it' },
+  { id: 'understand', num: '3', label: 'Understand' },
+];
+
 export function App() {
-  const [activeTab, setActiveTab] = useState<Tab>('setup');
-  const [problem, setProblem] = useState<ProblemSetup>(DEFAULT_PROBLEM);
-  const [schema, setSchema] = useState<ConstraintSchema>(DEFAULT_SCHEMA);
-  const [seed, setSeed] = useState<number>(42);
+  const [step, setStep] = useState<WorkflowStep>('add_code');
+  const [inputState, setInputState] = useState<ProblemInputState>(INITIAL_INPUT_STATE);
 
-  const [userCode, setUserCode] = useState(DEFAULT_USER_CODE);
-  const [refCode, setRefCode] = useState(DEFAULT_REF_CODE);
-  const [stdin, setStdin] = useState(DEFAULT_PROBLEM.sampleInput);
-  const [timeoutMs, setTimeoutMs] = useState(2500);
+  const [isExtracting, setIsExtracting] = useState(false);
+  const [extractError, setExtractError] = useState<string | null>(null);
+  const [inputValidationError, setInputValidationError] = useState<string | null>(null);
 
+  const [customTestInput, setCustomTestInput] = useState('');
   const [workerStatus, setWorkerStatus] = useState<WorkerStatus>(pyodideRunner.getStatus());
   const [workerError, setWorkerError] = useState<string | null>(null);
   const [isRunning, setIsRunning] = useState(false);
+  const [progressText, setProgressText] = useState<string>('');
+  const [runnerNotice, setRunnerNotice] = useState<string | null>(null);
 
   const [userResult, setUserResult] = useState<RunResult | null>(null);
   const [refResult, setRefResult] = useState<RunResult | null>(null);
@@ -148,15 +134,24 @@ export function App() {
   const [shrinkSteps, setShrinkSteps] = useState<ShrinkStep[]>([]);
   const [isShrinking, setIsShrinking] = useState(false);
   const [autopsy, setAutopsy] = useState<AutopsyState | null>(null);
-  const abortRef = useRef(false);
+  const [referenceProblem, setReferenceProblem] = useState<ReferenceProblemState | null>(null);
+  const runAbortRef = useRef<AbortController | null>(null);
 
   const [coachResponses, setCoachResponses] = useState<Partial<Record<CoachMode, CoachResponse>>>({});
   const [coachLoading, setCoachLoading] = useState<CoachMode | null>(null);
   const [coachError, setCoachError] = useState<string | null>(null);
 
   const [history, setHistory] = useState<BugSession[]>(() => loadHistory());
-  const [selectedBugTag, setSelectedBugTag] = useState<BugTag>('boundary');
-  const [savedNotice, setSavedNotice] = useState(false);
+
+  const internalSchema = useMemo(
+    () => buildInternalSchema(inputState.inputFormatAndConstraints),
+    [inputState.inputFormatAndConstraints]
+  );
+
+  const effectiveTimeoutMs = useMemo(
+    () => Math.max(250, Math.round(inputState.timeLimitSec * 1000)),
+    [inputState.timeLimitSec]
+  );
 
   useEffect(() => {
     const unsub = pyodideRunner.onStatusChange((status, err) => {
@@ -167,64 +162,135 @@ export function App() {
     return unsub;
   }, []);
 
-  const checkCaseFails = async (
-    testStdin: string
-  ): Promise<{ fails: boolean; uRes: RunResult; rRes: RunResult }> => {
-    const uRes = await pyodideRunner.run(userCode, testStdin, timeoutMs);
-    const rRes = await pyodideRunner.run(refCode, testStdin, timeoutMs);
-    const fails =
-      Boolean(uRes.error) ||
-      Boolean(rRes.error) ||
-      uRes.stdout.trim() !== rRes.stdout.trim();
-    return { fails, uRes, rRes };
+  const createRunSignal = (): AbortSignal => {
+    runAbortRef.current?.abort();
+    const controller = new AbortController();
+    runAbortRef.current = controller;
+    return controller.signal;
   };
 
-  const handleRunBoth = async () => {
-    setIsRunning(true);
+  const resetRunOutputs = () => {
+    setTestTiles([]);
+    setShrinkSteps([]);
+    setAutopsy(null);
+    setReferenceProblem(null);
     setUserResult(null);
     setRefResult(null);
+    setCoachResponses({});
+    setCoachError(null);
+    setProgressText('');
+    setRunnerNotice(null);
+  };
+
+  const handleExtractQuestion = async (stateSnapshot = inputState): Promise<boolean> => {
+    setExtractError(null);
+    setInputValidationError(null);
+    setIsExtracting(true);
     try {
-      const uRes = await pyodideRunner.run(userCode, stdin, timeoutMs);
-      setUserResult(uRes);
-      const rRes = await pyodideRunner.run(refCode, stdin, timeoutMs);
-      setRefResult(rRes);
+      const extracted = await extractQuestionDetails(stateSnapshot.questionText);
+      setInputState((prev) => ({
+        ...prev,
+        inputFormatAndConstraints: extracted.inputFormatAndConstraints,
+        outputFormat: extracted.outputFormat,
+        timeLimitSec: extracted.timeLimitSec,
+        ambiguities: extracted.ambiguities,
+        examplesDetected: extracted.examplesDetected,
+        questionExtracted: true,
+        questionConfirmed: extracted.ambiguities.length === 0,
+      }));
+      return true;
+    } catch (err) {
+      setExtractError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to read the question. Check your connection or switch to "I have correct code".'
+      );
+      return false;
     } finally {
-      setIsRunning(false);
+      setIsExtracting(false);
     }
   };
 
-  const handleBreakIt = async () => {
-    abortRef.current = false;
-    setIsRunning(true);
-    setAutopsy(null);
-    setShrinkSteps([]);
-    setCoachResponses({});
-    setCoachError(null);
-    setUserResult(null);
-    setRefResult(null);
+  const runBreakPipeline = async (stateToRun: ProblemInputState) => {
+    const signal = createRunSignal();
+    const schemaToRun = buildInternalSchema(stateToRun.inputFormatAndConstraints);
+    const timeoutMs = Math.max(250, Math.round(stateToRun.timeLimitSec * 1000));
 
-    const suite = generateTestSuite(schema, seed, 12);
+    resetRunOutputs();
+    setCustomTestInput((prev) =>
+      prev.trim() ? prev : generateInputFromSchema(schemaToRun, INTERNAL_GENERATOR_SEED, 'random')
+    );
+
+    if (stateToRun.mode === 'full_question') {
+      setRunnerNotice(
+        'Automatic brute-force generation from a full question will be added in Phase 4. Switch to "I have correct code" or click "Try a buggy example" to run live Python comparisons now.'
+      );
+      return;
+    }
+
+    if (stateToRun.studentLang !== 'python' || stateToRun.correctLang !== 'python') {
+      setRunnerNotice(
+        `Multi-language execution (${getLanguageLabel(stateToRun.studentLang)} / ${getLanguageLabel(stateToRun.correctLang)}) via Judge0 will be enabled in Phase 3. Python solutions run in your browser right now.`
+      );
+      return;
+    }
+
+    setIsRunning(true);
+
+    const suite = generateTestSuite(schemaToRun, INTERNAL_GENERATOR_SEED, 12);
     const initialTiles: TestTile[] = suite.map((t) => ({
       id: t.id,
       label: t.label,
       kind: t.kind,
-      seed: t.seed,
       stdin: t.stdin,
       status: 'pending',
     }));
     setTestTiles(initialTiles);
 
+    const runCode = (code: string, input: string, limit: number, sig?: AbortSignal) =>
+      pyodideRunner.run(code, input, limit, sig);
+
     try {
       for (let i = 0; i < suite.length; i++) {
-        if (abortRef.current) break;
+        if (signal.aborted) break;
         const tc = suite[i];
+        setProgressText(`Testing ${i + 1} of ${suite.length} (${tc.label})`);
         setTestTiles((prev) =>
           prev.map((t, idx) => (idx === i ? { ...t, status: 'running' } : t))
         );
 
-        const { fails, uRes, rRes } = await checkCaseFails(tc.stdin);
-        if (abortRef.current) break;
+        const cmp = await evaluateCaseWithReference(
+          runCode,
+          stateToRun.studentCode,
+          stateToRun.correctCode,
+          tc.stdin,
+          timeoutMs,
+          signal
+        );
 
+        if (signal.aborted || cmp.kind === 'cancelled') {
+          setProgressText('Stopped.');
+          setTestTiles((prev) =>
+            prev.map((t, idx) => (idx === i ? { ...t, status: 'pending' } : t))
+          );
+          break;
+        }
+
+        if (cmp.kind === 'reference_problem') {
+          setTestTiles((prev) =>
+            prev.map((t, idx) => (idx === i ? { ...t, status: 'pending' } : t))
+          );
+          setReferenceProblem({
+            message: cmp.message ?? 'Working solution failed.',
+            stdin: tc.stdin,
+            refResult: cmp.rRes,
+          });
+          setCustomTestInput(tc.stdin);
+          setProgressText('Stopped: issue found in the working solution (reference problem).');
+          break;
+        }
+
+        const fails = cmp.kind === 'student_fail';
         setTestTiles((prev) =>
           prev.map((t, idx) =>
             idx === i ? { ...t, status: fails ? 'fail' : 'pass' } : t
@@ -233,68 +299,202 @@ export function App() {
 
         if (fails) {
           setIsShrinking(true);
-          let latestU = uRes;
-          let latestR = rRes;
+          setProgressText(`Found failing case (${tc.label}) — shrinking to smallest input…`);
+          let latestU = cmp.uRes;
+          let latestR = cmp.rRes;
 
           const { smallestStdin } = await shrinkFailingInput(
             tc.stdin,
-            schema,
+            schemaToRun,
             async (candidateStdin) => {
-              if (abortRef.current) return false;
-              const res = await checkCaseFails(candidateStdin);
-              if (res.fails) {
+              if (signal.aborted) return false;
+              const res = await evaluateCaseWithReference(
+                runCode,
+                stateToRun.studentCode,
+                stateToRun.correctCode,
+                candidateStdin,
+                timeoutMs,
+                signal
+              );
+              if (signal.aborted || res.kind === 'cancelled') return false;
+              if (res.kind === 'reference_problem') return false;
+              if (res.kind === 'student_fail') {
                 latestU = res.uRes;
                 latestR = res.rRes;
+                return true;
               }
-              return res.fails;
+              return false;
             },
-            (step) => {
-              setShrinkSteps((prev) => [...prev, step]);
-            }
+            (s) => {
+              if (!signal.aborted) {
+                setShrinkSteps((prev) => [...prev, s]);
+              }
+            },
+            signal
           );
 
           setIsShrinking(false);
+          if (signal.aborted) {
+            setProgressText('Stopped.');
+            break;
+          }
+
+          const inferredCategory = tc.kind === 'edge' ? 'boundary' : 'off by one';
           setAutopsy({
-            seed: tc.seed,
             smallestStdin,
             userResult: latestU,
             refResult: latestR,
+            inferredCategory,
           });
-          setStdin(smallestStdin);
+          setCustomTestInput(smallestStdin);
+          setProgressText('Found smallest failing input. Open Understand to inspect the report and hints.');
+
+          const updatedHistory = saveSession({
+            id: `sess-${Date.now()}`,
+            timestamp: Date.now(),
+            problemTitle: stateToRun.title || 'Custom Problem',
+            smallestStdin,
+            seed: INTERNAL_GENERATOR_SEED,
+            bugTag: inferredCategory,
+            userCode: stateToRun.studentCode,
+            refCode: stateToRun.correctCode,
+          });
+          setHistory(updatedHistory);
           break;
+        }
+
+        if (i === suite.length - 1) {
+          setProgressText(`Passed all ${suite.length} generated tests.`);
         }
       }
     } finally {
+      if (runAbortRef.current?.signal === signal) {
+        runAbortRef.current = null;
+      }
       setIsRunning(false);
       setIsShrinking(false);
     }
   };
 
+  const handleStartBreakIt = async () => {
+    setInputValidationError(null);
+
+    if (!inputState.studentCode.trim()) {
+      setInputValidationError('Paste your solution before running tests.');
+      return;
+    }
+
+    if (inputState.mode === 'correct_code') {
+      if (!inputState.correctCode.trim()) {
+        setInputValidationError('Paste a working solution to compare outputs against, or switch to "I have the full question".');
+        return;
+      }
+      if (!inputState.inputFormatAndConstraints.trim()) {
+        setInputValidationError('Describe the input format and constraints so we know what valid inputs look like.');
+        return;
+      }
+      if (!inputState.outputFormat.trim()) {
+        setInputValidationError('Describe the expected output format.');
+        return;
+      }
+    } else {
+      if (!inputState.questionText.trim()) {
+        setInputValidationError('Paste the full question first.');
+        return;
+      }
+      if (!inputState.questionExtracted) {
+        const ok = await handleExtractQuestion(inputState);
+        if (ok) {
+          setInputValidationError(
+            'Review the extracted rules below and confirm them, then click "Break my code" again.'
+          );
+        }
+        return;
+      }
+      if (!inputState.questionConfirmed) {
+        setInputValidationError(
+          'Confirm the extracted input format, output format, and time limit (or clarify any flagged ambiguities) before continuing.'
+        );
+        return;
+      }
+    }
+
+    setStep('break_it');
+    await runBreakPipeline(inputState);
+  };
+
+  const handleTryBuggyExample = () => {
+    runAbortRef.current?.abort();
+    runAbortRef.current = null;
+    setExtractError(null);
+    setInputValidationError(null);
+    setInputState(BUGGY_EXAMPLE_STATE);
+    setStep('break_it');
+    void runBreakPipeline(BUGGY_EXAMPLE_STATE);
+  };
+
+  const handleRunSingleInput = async () => {
+    if (inputState.mode === 'full_question') {
+      setRunnerNotice(
+        'Full-question brute-force comparison will be enabled in Phase 4. Switch to "I have correct code" to test single inputs right now.'
+      );
+      return;
+    }
+    if (inputState.studentLang !== 'python' || inputState.correctLang !== 'python') {
+      setRunnerNotice(
+        `Server execution for ${getLanguageLabel(inputState.studentLang)} / ${getLanguageLabel(inputState.correctLang)} will be enabled in Phase 3.`
+      );
+      return;
+    }
+
+    const signal = createRunSignal();
+    setIsRunning(true);
+    setUserResult(null);
+    setRefResult(null);
+    setReferenceProblem(null);
+    setRunnerNotice(null);
+    try {
+      const uRes = await pyodideRunner.run(
+        inputState.studentCode,
+        customTestInput,
+        effectiveTimeoutMs,
+        signal
+      );
+      if (signal.aborted || uRes.cancelled) return;
+      setUserResult(uRes);
+
+      const rRes = await pyodideRunner.run(
+        inputState.correctCode,
+        customTestInput,
+        effectiveTimeoutMs,
+        signal
+      );
+      if (signal.aborted || rRes.cancelled) return;
+      setRefResult(rRes);
+
+      if (rRes.error || rRes.timedOut) {
+        const cmp = classifyComparisonResult(uRes, rRes);
+        setReferenceProblem({
+          message: cmp.message ?? 'Working solution failed.',
+          stdin: customTestInput,
+          refResult: rRes,
+        });
+      }
+    } finally {
+      if (runAbortRef.current?.signal === signal) {
+        runAbortRef.current = null;
+      }
+      setIsRunning(false);
+    }
+  };
+
   const handleStop = () => {
-    abortRef.current = true;
+    runAbortRef.current?.abort();
+    runAbortRef.current = null;
     pyodideRunner.terminate();
     setIsRunning(false);
     setIsShrinking(false);
-  };
-
-  const handleLoadBuggyExample = () => {
-    setProblem(DEFAULT_PROBLEM);
-    setSchema(DEFAULT_SCHEMA);
-    setUserCode(DEFAULT_USER_CODE);
-    setRefCode(DEFAULT_REF_CODE);
-    setStdin(DEFAULT_PROBLEM.sampleInput);
-    setUserResult(null);
-    setRefResult(null);
-    setTestTiles([]);
-    setShrinkSteps([]);
-    setAutopsy(null);
-    setActiveTab('arena');
-  };
-
-  const handleGenerateIntoStdin = () => {
-    const nextSeed = Math.floor(Math.random() * 100000) + 1;
-    setSeed(nextSeed);
-    setStdin(generateInputFromSchema(schema, nextSeed, 'random'));
+    setProgressText('Stopped.');
   };
 
   const handleAskCoach = async (mode: CoachMode) => {
@@ -303,10 +503,13 @@ export function App() {
     try {
       const res = await requestCoach({
         mode,
-        problemStatement: problem.statement,
-        constraints: problem.constraintsText,
-        timeLimitSec: problem.timeLimitSec,
-        studentCode: userCode,
+        problemStatement:
+          inputState.mode === 'full_question'
+            ? inputState.questionText
+            : `Output format: ${inputState.outputFormat}`,
+        constraints: inputState.inputFormatAndConstraints,
+        timeLimitSec: inputState.timeLimitSec,
+        studentCode: inputState.studentCode,
         smallestFailingCase: autopsy
           ? {
               stdin: autopsy.smallestStdin,
@@ -324,12 +527,10 @@ export function App() {
     }
   };
 
-  const outputsMatch =
-    userResult &&
-    refResult &&
-    !userResult.error &&
-    !refResult.error &&
-    userResult.stdout.trim() === refResult.stdout.trim();
+  const singleComparison =
+    userResult && refResult
+      ? classifyComparisonResult(userResult, refResult)
+      : null;
 
   return (
     <div className="app-shell">
@@ -338,39 +539,30 @@ export function App() {
           <div className="brand-icon">&lt;/&gt;</div>
           <div className="brand-text">
             <span className="brand-title">Break My Code</span>
-            <span className="brand-sub">SyntaxHacks 2026 · Debugging Playground</span>
+            <span className="brand-sub">Find the smallest case that breaks your code</span>
           </div>
         </div>
 
-        <nav className="tab-nav">
-          <button
-            className={`tab-btn ${activeTab === 'setup' ? 'active' : ''}`}
-            onClick={() => setActiveTab('setup')}
-          >
-            <Sliders size={14} />
-            01 Setup
-          </button>
-          <button
-            className={`tab-btn ${activeTab === 'arena' ? 'active' : ''}`}
-            onClick={() => setActiveTab('arena')}
-          >
-            <Code2 size={14} />
-            02 Arena
-          </button>
-          <button
-            className={`tab-btn ${activeTab === 'speed' ? 'active' : ''}`}
-            onClick={() => setActiveTab('speed')}
-          >
-            <Gauge size={14} />
-            03 Speed Lab
-          </button>
-          <button
-            className={`tab-btn ${activeTab === 'patterns' ? 'active' : ''}`}
-            onClick={() => setActiveTab('patterns')}
-          >
-            <History size={14} />
-            04 My Patterns
-          </button>
+        <nav className="progress-stepper" aria-label="Workflow steps">
+          {STEPS.map((s, idx) => {
+            const isCurrent = step === s.id;
+            const currentIdx = STEPS.findIndex((item) => item.id === step);
+            const isDone = idx < currentIdx;
+            return (
+              <button
+                key={s.id}
+                type="button"
+                aria-current={isCurrent ? 'step' : undefined}
+                className={`step-pill ${isCurrent ? 'active' : ''} ${
+                  isDone ? 'done' : ''
+                }`}
+                onClick={() => setStep(s.id)}
+              >
+                <span className="step-num">{s.num}</span>
+                <span>{s.label}</span>
+              </button>
+            );
+          })}
         </nav>
 
         <div className="topbar-actions">
@@ -380,27 +572,19 @@ export function App() {
             {workerStatus === 'error' && <AlertTriangle size={14} />}
             <span>
               {workerStatus === 'idle' && 'Python Idle'}
-              {workerStatus === 'loading' && 'Loading Pyodide…'}
+              {workerStatus === 'loading' && 'Loading Python…'}
               {workerStatus === 'ready' && 'Python Ready'}
               {workerStatus === 'error' && 'Worker Error'}
             </span>
           </div>
 
-          <button className="btn btn-coral" onClick={handleLoadBuggyExample}>
-            <Zap size={15} />
-            Try a buggy example
-          </button>
-
           <button
+            type="button"
             className="btn btn-secondary"
             onClick={() => {
-              setTestTiles([]);
-              setShrinkSteps([]);
-              setAutopsy(null);
-              setUserResult(null);
-              setRefResult(null);
-              setCoachResponses({});
-              setCoachError(null);
+              handleStop();
+              resetRunOutputs();
+              setStep('add_code');
             }}
           >
             <RotateCcw size={14} />
@@ -409,154 +593,108 @@ export function App() {
         </div>
       </header>
 
-      <div className="pitch-banner">
-        “Don’t just tell me it’s wrong. Show me the smallest case that proves it.”
-      </div>
-
       {workerError && (
-        <div className="banner-error">
+        <div className="banner-error" role="alert">
           <AlertTriangle size={16} />
-          <span>Pyodide failed to load: {workerError}</span>
+          <span>Browser Python runtime failed to load: {workerError}</span>
         </div>
       )}
 
       <main className="main-content">
-        {activeTab === 'setup' ? (
-          <SetupPanel
-            problem={problem}
-            onProblemChange={setProblem}
-            schema={schema}
-            onSchemaChange={setSchema}
-            seed={seed}
-            onSeedChange={setSeed}
-            onGoToArena={() => setActiveTab('arena')}
-          />
-        ) : activeTab === 'patterns' ? (
-          <PatternsPanel
-            history={history}
-            onReopenSession={(s) => {
-              setUserCode(s.userCode);
-              setRefCode(s.refCode);
-              setStdin(s.smallestStdin);
-              setSeed(s.seed);
-              setActiveTab('arena');
+        {step === 'add_code' && (
+          <AddCodeScreen
+            input={inputState}
+            onChange={(next) => {
+              setInputValidationError(null);
+              setInputState(next);
             }}
-            onClearHistory={() => {
-              clearHistory();
-              setHistory([]);
+            isExtracting={isExtracting}
+            extractError={extractError}
+            validationError={inputValidationError}
+            onExtractQuestion={() => handleExtractQuestion(inputState)}
+            onStartBreakIt={() => {
+              void handleStartBreakIt();
             }}
+            onTryBuggyExample={handleTryBuggyExample}
           />
-        ) : activeTab === 'speed' ? (
-          <SpeedLabPanel
-            userCode={userCode}
-            schema={schema}
-            timeLimitSec={problem.timeLimitSec}
-            seed={seed}
-          />
-        ) : (
-          <>
-            <section className="editors-grid">
-              <div className="editor-card">
-                <div className="card-header">
-                  <span>Your Solution (Python)</span>
-                </div>
-                <div className="editor-wrap">
-                  <Editor
-                    height="300px"
-                    defaultLanguage="python"
-                    theme="vs-dark"
-                    value={userCode}
-                    onChange={(val) => setUserCode(val ?? '')}
-                    options={{
-                      minimap: { enabled: false },
-                      fontSize: 13,
-                      scrollBeyondLastLine: false,
-                      automaticLayout: true,
-                    }}
-                  />
-                </div>
+        )}
+
+        {step === 'break_it' && (
+          <div className="step-stack">
+            <div className="step-top-row">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setStep('add_code')}
+              >
+                <ArrowLeft size={15} />
+                Back to Add code
+              </button>
+
+              <div className="step-status-wrap" aria-live="polite">
+                {progressText && <span className="progress-badge">{progressText}</span>}
               </div>
 
-              <div className="editor-card">
-                <div className="card-header">
-                  <span>Reference Solution (Slow but Correct)</span>
-                </div>
-                <div className="editor-wrap">
-                  <Editor
-                    height="300px"
-                    defaultLanguage="python"
-                    theme="vs-dark"
-                    value={refCode}
-                    onChange={(val) => setRefCode(val ?? '')}
-                    options={{
-                      minimap: { enabled: false },
-                      fontSize: 13,
-                      scrollBeyondLastLine: false,
-                      automaticLayout: true,
-                    }}
-                  />
-                </div>
-              </div>
-            </section>
+              {isRunning ? (
+                <button type="button" className="btn btn-coral" onClick={handleStop}>
+                  <Square size={16} />
+                  Stop
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setStep('understand')}
+                >
+                  Understand results
+                  <ArrowRight size={16} />
+                </button>
+              )}
+            </div>
 
-            <section className="controls-bar">
-              <div className="stdin-box">
-                <div className="stdin-label-row">
-                  <label htmlFor="stdin-input">Test Input (stdin)</label>
-                  <button
-                    type="button"
-                    className="chip-btn"
-                    onClick={handleGenerateIntoStdin}
-                  >
-                    <RefreshCw size={12} /> Generate from schema
-                  </button>
+            {runnerNotice && (
+              <div className="banner-warning" role="status">
+                <AlertTriangle size={16} />
+                <span>{runnerNotice}</span>
+              </div>
+            )}
+
+            {referenceProblem && (
+              <section className="results-section" aria-live="polite">
+                <div className="banner-error" role="alert">
+                  <AlertTriangle size={16} />
+                  <div>
+                    <strong>Reference problem:</strong> {referenceProblem.message} Your code was not blamed for this failure.
+                  </div>
                 </div>
-                <textarea
-                  id="stdin-input"
-                  rows={3}
-                  value={stdin}
-                  onChange={(e) => setStdin(e.target.value)}
-                  placeholder="Paste sample input here..."
-                />
-              </div>
-
-              <div className="run-controls">
-                <label className="timeout-label">
-                  Timeout (ms)
-                  <input
-                    type="number"
-                    min={500}
-                    max={10000}
-                    step={500}
-                    value={timeoutMs}
-                    onChange={(e) => setTimeoutMs(Number(e.target.value) || 2500)}
-                  />
-                </label>
-
-                {!isRunning ? (
-                  <>
-                    <button className="btn btn-secondary" onClick={handleRunBoth}>
-                      <Play size={16} />
-                      Run Once
-                    </button>
-                    <button className="btn btn-primary" onClick={handleBreakIt}>
-                      <Zap size={16} />
-                      Break it
-                    </button>
-                  </>
-                ) : (
-                  <button className="btn btn-coral" onClick={handleStop}>
-                    <Square size={16} />
-                    Stop
-                  </button>
-                )}
-              </div>
-            </section>
+                <div className="results-grid">
+                  <div className="result-card">
+                    <div className="card-header">Program Input That Failed Working Solution</div>
+                    <div className="result-body">
+                      <pre className="stdout-pre">{referenceProblem.stdin || '(empty input)'}</pre>
+                    </div>
+                  </div>
+                  <ResultCard title="Working Solution Output" result={referenceProblem.refResult} />
+                </div>
+              </section>
+            )}
 
             {testTiles.length > 0 && (
               <section className="tiles-section">
                 <div className="results-header">
-                  <h2>Test Suite (Edge Cases &amp; Random)</h2>
+                  <h2>Generated Checks</h2>
+                  {!isRunning && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => {
+                        void runBreakPipeline(inputState);
+                      }}
+                    >
+                      <Zap size={14} />
+                      Run checks again
+                    </button>
+                  )}
                 </div>
                 <div className="tiles-grid">
                   {testTiles.map((tile) => (
@@ -584,7 +722,8 @@ export function App() {
                 <div className="results-header">
                   <h2>
                     <Shrink size={16} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                    Shrinker ({shrinkSteps.length} {shrinkSteps.length === 1 ? 'step' : 'steps'})
+                    Minimal Input Finder ({shrinkSteps.length}{' '}
+                    {shrinkSteps.length === 1 ? 'step' : 'steps'})
                   </h2>
                   {isShrinking && (
                     <span className="status-pill status-loading">
@@ -617,13 +756,104 @@ export function App() {
               </section>
             )}
 
-            {autopsy && (
+            <section className="controls-bar">
+              <div className="stdin-box">
+                <div className="stdin-label-row">
+                  <label htmlFor="program-input-box">Try one program input</label>
+                  <span className="muted" style={{ fontSize: '0.78rem' }}>
+                    Time limit: {inputState.timeLimitSec}s
+                  </span>
+                </div>
+                <textarea
+                  id="program-input-box"
+                  rows={3}
+                  value={customTestInput}
+                  onChange={(e) => setCustomTestInput(e.target.value)}
+                  placeholder="Paste one test input here to check your output vs the working solution..."
+                />
+              </div>
+              <div className="run-controls">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={isRunning}
+                  onClick={() => {
+                    void handleRunSingleInput();
+                  }}
+                >
+                  <Play size={15} />
+                  Run this input
+                </button>
+              </div>
+            </section>
+
+            {(userResult || refResult) && !autopsy && !referenceProblem && (
+              <section className="results-section">
+                <div className="results-header">
+                  <h2>Single Input Results</h2>
+                  {singleComparison && (
+                    <div
+                      className={`verdict-pill ${
+                        singleComparison.kind === 'pass'
+                          ? 'verdict-pass'
+                          : 'verdict-fail'
+                      }`}
+                    >
+                      {singleComparison.kind === 'pass' ? (
+                        <>
+                          <CheckCircle2 size={15} /> Outputs Match
+                        </>
+                      ) : singleComparison.kind === 'reference_problem' ? (
+                        <>
+                          <AlertTriangle size={15} /> Reference problem
+                        </>
+                      ) : (
+                        <>
+                          <XCircle size={15} /> Mismatch or Error
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="results-grid">
+                  <ResultCard title="Your Output" result={userResult} />
+                  <ResultCard title="Expected Output (Working Solution)" result={refResult} />
+                </div>
+              </section>
+            )}
+          </div>
+        )}
+
+        {step === 'understand' && (
+          <div className="step-stack">
+            <div className="step-top-row">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setStep('break_it')}
+              >
+                <ArrowLeft size={15} />
+                Back to Break it
+              </button>
+
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setStep('add_code')}
+              >
+                Test another solution
+                <ArrowRight size={15} />
+              </button>
+            </div>
+
+            {autopsy ? (
               <section className="autopsy-section">
                 <div className="results-header">
-                  <h2>Autopsy (Smallest Failing Case · seed {autopsy.seed})</h2>
+                  <h2>Smallest Failing Case</h2>
                 </div>
                 <div className="autopsy-input-box">
-                  <div className="card-header">Smallest Failing Input</div>
+                  <div className="card-header">Smallest Failing Program Input</div>
                   <pre className="stdout-pre" style={{ padding: 12 }}>
                     {autopsy.smallestStdin}
                   </pre>
@@ -631,49 +861,15 @@ export function App() {
                 <div className="results-grid">
                   <ResultCard title="Your Output" result={autopsy.userResult} />
                   <ResultCard
-                    title="Expected Output (Reference)"
+                    title="Expected Output (Working Solution)"
                     result={autopsy.refResult}
                   />
-                </div>
-
-                <div className="save-session-bar">
-                  <select
-                    value={selectedBugTag}
-                    onChange={(e) => setSelectedBugTag(e.target.value as BugTag)}
-                  >
-                    <option value="boundary">boundary</option>
-                    <option value="overflow or large values">overflow or large values</option>
-                    <option value="off by one">off by one</option>
-                    <option value="initialisation">initialisation</option>
-                    <option value="wrong greedy choice">wrong greedy choice</option>
-                    <option value="too slow">too slow</option>
-                  </select>
-                  <button
-                    className="btn btn-secondary"
-                    onClick={() => {
-                      const next = saveSession({
-                        id: `sess-${Date.now()}`,
-                        timestamp: Date.now(),
-                        problemTitle: problem.title,
-                        smallestStdin: autopsy.smallestStdin,
-                        seed: autopsy.seed,
-                        bugTag: selectedBugTag,
-                        userCode,
-                        refCode,
-                      });
-                      setHistory(next);
-                      setSavedNotice(true);
-                      setTimeout(() => setSavedNotice(false), 2500);
-                    }}
-                  >
-                    <BookmarkPlus size={15} />
-                    {savedNotice ? 'Saved to My Patterns!' : 'Save to My Patterns'}
-                  </button>
                 </div>
 
                 <div className="coach-box">
                   <div className="coach-actions">
                     <button
+                      type="button"
                       className="btn btn-secondary"
                       disabled={coachLoading !== null}
                       onClick={() => handleAskCoach('hint1')}
@@ -683,6 +879,7 @@ export function App() {
                     </button>
                     {coachResponses.hint1 && (
                       <button
+                        type="button"
                         className="btn btn-secondary"
                         disabled={coachLoading !== null}
                         onClick={() => handleAskCoach('hint2')}
@@ -693,6 +890,7 @@ export function App() {
                     )}
                     {coachResponses.hint2 && (
                       <button
+                        type="button"
                         className="btn btn-secondary"
                         disabled={coachLoading !== null}
                         onClick={() => handleAskCoach('hint3')}
@@ -703,14 +901,16 @@ export function App() {
                     )}
                     {coachResponses.hint3 && (
                       <button
+                        type="button"
                         className="btn btn-primary"
                         disabled={coachLoading !== null}
                         onClick={() => handleAskCoach('solution')}
                       >
-                        {coachLoading === 'solution' ? 'Loading…' : 'Show Solution'}
+                        {coachLoading === 'solution' ? 'Loading…' : 'Show Fix'}
                       </button>
                     )}
                     <button
+                      type="button"
                       className="btn btn-secondary"
                       disabled={coachLoading !== null}
                       onClick={() => handleAskCoach('analysis')}
@@ -721,7 +921,7 @@ export function App() {
                   </div>
 
                   {coachError && (
-                    <div className="banner-error">
+                    <div className="banner-error" role="alert">
                       <AlertTriangle size={15} />
                       <span>{coachError}</span>
                     </div>
@@ -734,7 +934,7 @@ export function App() {
                       return (
                         <div key={m} className="coach-card">
                           <div className="card-header">
-                            <span>{m.toUpperCase()}</span>
+                            <span>{m === 'solution' ? 'SUGGESTED FIX' : m.toUpperCase()}</span>
                             {r.confidence && (
                               <span className="timing">confidence: {r.confidence}</span>
                             )}
@@ -743,12 +943,8 @@ export function App() {
                             <p>{r.message}</p>
                             {m === 'analysis' && (
                               <div className="analysis-meta">
-                                {r.time_complexity && (
-                                  <span>Time: {r.time_complexity}</span>
-                                )}
-                                {r.space_complexity && (
-                                  <span>Space: {r.space_complexity}</span>
-                                )}
+                                {r.time_complexity && <span>Time: {r.time_complexity}</span>}
+                                {r.space_complexity && <span>Space: {r.space_complexity}</span>}
                                 {r.tle_risk && <span>TLE Risk: {r.tle_risk}</span>}
                                 {r.lines?.length > 0 && (
                                   <span>Dominant lines: {r.lines.join(', ')}</span>
@@ -762,38 +958,46 @@ export function App() {
                   )}
                 </div>
               </section>
+            ) : (
+              <div className="setup-card">
+                <div className="card-body">
+                  <p className="muted" style={{ margin: 0 }}>
+                    {testTiles.length > 0
+                      ? 'No failing test case was found in this run.'
+                      : 'Run tests in Step 2 ("Break it") to see the failing case, hints, and runtime breakdown here.'}
+                  </p>
+                </div>
+              </div>
             )}
 
-            {(userResult || refResult) && !autopsy && (
-              <section className="results-section">
-                <div className="results-header">
-                  <h2>Single Run Results</h2>
-                  {userResult && refResult && (
-                    <div
-                      className={`verdict-pill ${
-                        outputsMatch ? 'verdict-pass' : 'verdict-fail'
-                      }`}
-                    >
-                      {outputsMatch ? (
-                        <>
-                          <CheckCircle2 size={15} /> Outputs Match
-                        </>
-                      ) : (
-                        <>
-                          <XCircle size={15} /> Mismatch or Error
-                        </>
-                      )}
-                    </div>
-                  )}
-                </div>
+            <SpeedLabPanel
+              userCode={inputState.studentCode}
+              schema={internalSchema}
+              timeLimitSec={inputState.timeLimitSec}
+              seed={INTERNAL_GENERATOR_SEED}
+            />
 
-                <div className="results-grid">
-                  <ResultCard title="Your Output" result={userResult} />
-                  <ResultCard title="Expected Output (Reference)" result={refResult} />
-                </div>
-              </section>
-            )}
-          </>
+            <PatternsPanel
+              history={history}
+              onReopenSession={(s) => {
+                setInputState((prev) => ({
+                  ...prev,
+                  title: s.problemTitle,
+                  studentCode: s.userCode,
+                  studentLang: 'python',
+                  mode: 'correct_code',
+                  correctCode: s.refCode,
+                  correctLang: 'python',
+                }));
+                setCustomTestInput(s.smallestStdin);
+                setStep('add_code');
+              }}
+              onClearHistory={() => {
+                clearHistory();
+                setHistory([]);
+              }}
+            />
+          </div>
         )}
       </main>
     </div>
@@ -820,7 +1024,7 @@ function ResultCard({ title, result }: { title: string; result: RunResult | null
         {result.error ? (
           <pre className="error-pre">{result.error}</pre>
         ) : (
-          <pre className="stdout-pre">{result.stdout || '(empty stdout)'}</pre>
+          <pre className="stdout-pre">{result.stdout || '(empty output)'}</pre>
         )}
         {result.stderr && <pre className="stderr-pre">{result.stderr}</pre>}
       </div>

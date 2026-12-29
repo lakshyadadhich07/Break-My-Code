@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   ResponsiveContainer,
   LineChart,
@@ -8,7 +8,7 @@ import {
   Tooltip,
   CartesianGrid,
 } from 'recharts';
-import { Gauge, Play, Loader2, AlertTriangle } from 'lucide-react';
+import { Gauge, Play, Square, AlertTriangle } from 'lucide-react';
 import { pyodideRunner } from '../lib/pyodideRunner';
 import { type ConstraintSchema, generateInputFromSchema } from '../lib/schema';
 
@@ -35,6 +35,7 @@ export function SpeedLabPanel({
   const [timings, setTimings] = useState<TimingPoint[]>([]);
   const [isRunning, setIsRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const maxConstraintN = useMemo(() => {
     const arrField = schema.fields.find((f) => f.type === 'array' || f.type === 'string');
@@ -47,6 +48,10 @@ export function SpeedLabPanel({
   const [sliderN, setSliderN] = useState<number>(Math.min(10000, maxConstraintN));
 
   const runBenchmark = async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setIsRunning(true);
     setError(null);
     setTimings([]);
@@ -54,6 +59,7 @@ export function SpeedLabPanel({
     const results: TimingPoint[] = [];
     try {
       for (const size of BENCH_SIZES) {
+        if (controller.signal.aborted) break;
         const sizedSchema: ConstraintSchema = {
           fields: schema.fields.map((f) =>
             f.type === 'array' || f.type === 'string'
@@ -62,7 +68,10 @@ export function SpeedLabPanel({
           ),
         };
         const input = generateInputFromSchema(sizedSchema, seed + size, 'random');
-        const res = await pyodideRunner.run(userCode, input, 3000);
+        const res = await pyodideRunner.run(userCode, input, 3000, controller.signal);
+        if (controller.signal.aborted || res.cancelled) {
+          break;
+        }
         if (res.error) {
           setError(`Failed at n=${size}: ${res.error}`);
           break;
@@ -71,8 +80,18 @@ export function SpeedLabPanel({
         setTimings([...results]);
       }
     } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
       setIsRunning(false);
     }
+  };
+
+  const handleStopBenchmark = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    pyodideRunner.terminate();
+    setIsRunning(false);
   };
 
   // Simple power-law / linear-or-quadratic fit from measured points
@@ -113,21 +132,15 @@ export function SpeedLabPanel({
             <Gauge size={14} />
             SPEED LAB (BROWSER PYTHON BENCHMARK)
           </span>
-          <button
-            className="btn btn-primary"
-            onClick={runBenchmark}
-            disabled={isRunning}
-          >
-            {isRunning ? (
-              <>
-                <Loader2 size={15} className="spin" /> Benchmarking…
-              </>
-            ) : (
-              <>
-                <Play size={15} /> Run Benchmark
-              </>
-            )}
-          </button>
+          {!isRunning ? (
+            <button className="btn btn-primary" onClick={runBenchmark}>
+              <Play size={15} /> Run Benchmark
+            </button>
+          ) : (
+            <button className="btn btn-coral" onClick={handleStopBenchmark}>
+              <Square size={15} /> Stop
+            </button>
+          )}
         </div>
 
         <div className="card-body">

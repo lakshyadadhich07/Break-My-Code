@@ -67,6 +67,9 @@ self.onmessage = async (event: MessageEvent<WorkerInMessage>) => {
       pyodide.globals.set('__bmc_code__', code);
       pyodide.globals.set('__bmc_stdin__', stdin);
 
+      // Signal that runtime is ready and execution is starting so host starts timeout only now.
+      self.postMessage({ id, type: 'started' });
+
       const start = performance.now();
       const rawResult = await pyodide.runPythonAsync(`
 import sys, io, traceback

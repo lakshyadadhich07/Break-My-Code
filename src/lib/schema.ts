@@ -225,34 +225,99 @@ export function generateTestSuite(
   return cases;
 }
 
-export function parseConstraintsHeuristic(text: string): Partial<ArrayFieldSchema> {
-  const lower = text.toLowerCase();
-  const result: Partial<ArrayFieldSchema> = {};
+export function parseNumericToken(token: string): number {
+  const cleaned = token
+    .trim()
+    .replace(/,/g, '')
+    .replace(/×|·/g, '*')
+    .replace(/\s+/g, '');
 
-  // Match patterns like "1 <= n <= 10^5" or "2 ≤ n ≤ 1000"
-  const nMatch = lower.match(/(\d+)\s*(?:<=|≤)\s*n\s*(?:<=|≤)\s*(\d+(?:\^\d+)?)/);
-  if (nMatch) {
-    result.lengthMin = clamp(parseInt(nMatch[1], 10), 0, 100000);
-    result.lengthMax = parsePower(nMatch[2]);
+  if (!cleaned) return Number.NaN;
+
+  // Handle optional leading sign and optional coefficient before power: e.g. -10^4, 2*10^5, -3*10^6
+  const mulPowMatch = cleaned.match(/^([+-]?(?:\d+(?:\.\d+)?)\*)?([+-]?\d+(?:\.\d+)?)\^([+-]?\d+)$/);
+  if (mulPowMatch) {
+    if (mulPowMatch[1]) {
+      const coeff = Number(mulPowMatch[1].slice(0, -1));
+      const base = Number(mulPowMatch[2]);
+      const exp = Number(mulPowMatch[3]);
+      if (!Number.isNaN(coeff) && !Number.isNaN(base) && !Number.isNaN(exp)) {
+        return coeff * Math.pow(base, exp);
+      }
+    } else {
+      // Standard math precedence: -10^4 means -(10^4) = -10000, not (-10)^4
+      const rawBase = mulPowMatch[2];
+      const exp = Number(mulPowMatch[3]);
+      const sign = rawBase.startsWith('-') ? -1 : 1;
+      const absBase = Number(rawBase.replace(/^[+-]/, ''));
+      if (!Number.isNaN(absBase) && !Number.isNaN(exp)) {
+        return sign * Math.pow(absBase, exp);
+      }
+    }
   }
 
-  // Match patterns like "-10^9 <= a[i] <= 10^9"
-  const vMatch = lower.match(/(-?\d+(?:\^\d+)?)\s*(?:<=|≤)\s*a\[?i\]?\s*(?:<=|≤)\s*(-?\d+(?:\^\d+)?)/);
-  if (vMatch) {
-    result.valMin = parsePower(vMatch[1]);
-    result.valMax = parsePower(vMatch[2]);
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : Number.NaN;
+}
+
+const NUM_TOKEN_PATTERN = '[+-]?\\d+(?:,\\d{3})*(?:\\.\\d+)?(?:\\s*[\\*×·]\\s*\\d+(?:\\.\\d+)?\\^\\d+|\\^\\d+|[eE][+-]?\\d+)?';
+
+export function parseConstraintsHeuristic(text: string): Partial<ArrayFieldSchema> {
+  const result: Partial<ArrayFieldSchema> = {};
+
+  // Match size bounds like "1 <= n <= 2*10^5", "2 ≤ N ≤ 1000", or "n from 1 to 2*10^5"
+  const nBetweenRe = new RegExp(
+    `(${NUM_TOKEN_PATTERN})\\s*(?:<=|≤|<)\\s*(?:n|N)\\s*(?:<=|≤|<)\\s*(${NUM_TOKEN_PATTERN})`
+  );
+  const nMatch = text.match(nBetweenRe);
+  if (nMatch) {
+    const lo = parseNumericToken(nMatch[1]);
+    const hi = parseNumericToken(nMatch[2]);
+    if (!Number.isNaN(lo)) {
+      result.lengthMin = clamp(Math.trunc(lo), 0, 10_000_000);
+    }
+    if (!Number.isNaN(hi)) {
+      result.lengthMax = clamp(Math.trunc(hi), 1, 10_000_000);
+    }
+  } else {
+    const nUpperRe = new RegExp(`\\b(?:n|N)\\s*(?:<=|≤|<)\\s*(${NUM_TOKEN_PATTERN})`);
+    const upperMatch = text.match(nUpperRe);
+    if (upperMatch) {
+      const hi = parseNumericToken(upperMatch[1]);
+      if (!Number.isNaN(hi)) {
+        result.lengthMax = clamp(Math.trunc(hi), 1, 10_000_000);
+      }
+    }
+  }
+
+  // Match element value bounds like "-10^4 <= a[i] <= 10^4", "-10^4 to 10^4", or "-10^9 <= nums[i] <= 10^9"
+  const vBetweenRe = new RegExp(
+    `(${NUM_TOKEN_PATTERN})\\s*(?:<=|≤|<)\\s*(?:[a-zA-Z_]\\w*(?:\\[\\s*\\w+\\s*\\]|_\\w+)?)\\s*(?:<=|≤|<)\\s*(${NUM_TOKEN_PATTERN})`
+  );
+  const vToRe = new RegExp(
+    `(${NUM_TOKEN_PATTERN})\\s*(?:to|\\.\\.)\\s*(${NUM_TOKEN_PATTERN})`,
+    'i'
+  );
+  // Prefer explicit variable-range match that isn't the n range
+  const allRangeMatches = [...text.matchAll(new RegExp(vBetweenRe.source, 'g'))];
+  const valRange =
+    allRangeMatches.find((m) => !/^(?:<=|≤|<)\s*(?:n|N)\s*(?:<=|≤|<)$/i.test(m[0].replace(m[1], '').replace(m[2], '').trim())) ??
+    null;
+
+  if (valRange) {
+    const lo = parseNumericToken(valRange[1]);
+    const hi = parseNumericToken(valRange[2]);
+    if (!Number.isNaN(lo)) result.valMin = lo;
+    if (!Number.isNaN(hi)) result.valMax = hi;
+  } else {
+    const toMatch = text.match(vToRe);
+    if (toMatch) {
+      const lo = parseNumericToken(toMatch[1]);
+      const hi = parseNumericToken(toMatch[2]);
+      if (!Number.isNaN(lo)) result.valMin = lo;
+      if (!Number.isNaN(hi)) result.valMax = hi;
+    }
   }
 
   return result;
-}
-
-function parsePower(token: string): number {
-  if (token.includes('^')) {
-    const [base, exp] = token.split('^').map(Number);
-    if (!Number.isNaN(base) && !Number.isNaN(exp)) {
-      return Math.pow(base, exp);
-    }
-  }
-  const n = Number(token);
-  return Number.isNaN(n) ? 100 : n;
 }

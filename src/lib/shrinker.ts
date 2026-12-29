@@ -111,12 +111,17 @@ export async function shrinkFailingInput(
   initialStdin: string,
   schema: ConstraintSchema,
   isFailing: (stdin: string) => Promise<boolean>,
-  onStep?: (step: ShrinkStep) => void
-): Promise<{ smallestStdin: string; steps: ShrinkStep[] }> {
+  onStep?: (step: ShrinkStep) => void,
+  signal?: AbortSignal
+): Promise<{ smallestStdin: string; steps: ShrinkStep[]; cancelled?: boolean }> {
   const steps: ShrinkStep[] = [
     { step: 0, stdin: initialStdin, description: 'Initial failing input' },
   ];
   onStep?.(steps[0]);
+
+  if (signal?.aborted) {
+    return { smallestStdin: initialStdin, steps, cancelled: true };
+  }
 
   const parsed = parseStdinWithSchema(initialStdin, schema);
   if (!parsed) {
@@ -128,9 +133,11 @@ export async function shrinkFailingInput(
   let stepNum = 1;
 
   const tryCandidate = async (candidate: ParsedField[], description: string): Promise<boolean> => {
+    if (signal?.aborted) return false;
     const nextStdin = serializeParsed(candidate);
     if (nextStdin === currentStdin) return false;
     const fails = await isFailing(nextStdin);
+    if (signal?.aborted) return false;
     if (fails) {
       current = candidate;
       currentStdin = nextStdin;
@@ -144,13 +151,16 @@ export async function shrinkFailingInput(
 
   // Phase 1: Remove elements from arrays and strings (delta-debugging style)
   for (let fi = 0; fi < current.length; fi++) {
+    if (signal?.aborted) return { smallestStdin: currentStdin, steps, cancelled: true };
     const field = current[fi];
     if (field.type === 'array') {
       let chunkSize = Math.max(1, Math.floor(field.values.length / 2));
       while (chunkSize >= 1 && (current[fi] as ParsedArray).values.length > field.lengthMin) {
+        if (signal?.aborted) return { smallestStdin: currentStdin, steps, cancelled: true };
         let removedAny = false;
         const arrField = current[fi] as ParsedArray;
         for (let start = 0; start < arrField.values.length; start += chunkSize) {
+          if (signal?.aborted) return { smallestStdin: currentStdin, steps, cancelled: true };
           if (arrField.values.length - chunkSize < field.lengthMin) break;
           const nextArr = [
             ...arrField.values.slice(0, start),
@@ -175,9 +185,11 @@ export async function shrinkFailingInput(
     } else if (field.type === 'string') {
       let chunkSize = Math.max(1, Math.floor(field.value.length / 2));
       while (chunkSize >= 1 && (current[fi] as ParsedString).value.length > field.lengthMin) {
+        if (signal?.aborted) return { smallestStdin: currentStdin, steps, cancelled: true };
         let removedAny = false;
         const strField = current[fi] as ParsedString;
         for (let start = 0; start < strField.value.length; start += chunkSize) {
+          if (signal?.aborted) return { smallestStdin: currentStdin, steps, cancelled: true };
           if (strField.value.length - chunkSize < field.lengthMin) break;
           const nextStr =
             strField.value.slice(0, start) + strField.value.slice(start + chunkSize);
@@ -202,6 +214,7 @@ export async function shrinkFailingInput(
 
   // Phase 2: Reduce integer values toward 0 (or min if 0 is out of range)
   for (let fi = 0; fi < current.length; fi++) {
+    if (signal?.aborted) return { smallestStdin: currentStdin, steps, cancelled: true };
     const field = current[fi];
     if (field.type === 'int') {
       const target = field.min <= 0 && field.max >= 0 ? 0 : field.min;
@@ -215,10 +228,12 @@ export async function shrinkFailingInput(
       const target = field.valMin <= 0 && field.valMax >= 0 ? 0 : field.valMin;
       const arrLen = (current[fi] as ParsedArray).values.length;
       for (let i = 0; i < arrLen; i++) {
+        if (signal?.aborted) return { smallestStdin: currentStdin, steps, cancelled: true };
         const curVal = (current[fi] as ParsedArray).values[i];
         if (curVal === target) continue;
         const mid = Math.trunc((curVal + target) / 2);
         for (const tryVal of [target, mid]) {
+          if (signal?.aborted) return { smallestStdin: currentStdin, steps, cancelled: true };
           if (tryVal < field.valMin || tryVal > field.valMax || tryVal === curVal) continue;
           const cand = cloneFields(current);
           (cand[fi] as ParsedArray).values[i] = tryVal;
@@ -230,5 +245,5 @@ export async function shrinkFailingInput(
     }
   }
 
-  return { smallestStdin: currentStdin, steps };
+  return { smallestStdin: currentStdin, steps, cancelled: signal?.aborted };
 }

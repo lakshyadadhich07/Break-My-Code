@@ -33,8 +33,8 @@ export function PatternsPanel({
         <div className="setup-card">
           <div className="card-body">
             <p className="muted" style={{ margin: 0 }}>
-              Save at least 3 confirmed bug sessions from Autopsy to unlock recurring
-              mistake patterns and practice suggestions. ({history.length}/3 recorded)
+              Save or run at least 3 failing sessions to unlock recurring mistake
+              patterns and practice suggestions. ({history.length}/3 recorded)
             </p>
           </div>
         </div>
@@ -61,7 +61,7 @@ export function PatternsPanel({
                       className="chip-btn"
                       onClick={() => onReopenSession(s)}
                     >
-                      {s.problemTitle} (seed {s.seed})
+                      {s.problemTitle}
                       <ArrowUpRight size={12} />
                     </button>
                   ))}
