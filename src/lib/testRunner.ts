@@ -189,3 +189,141 @@ export async function evaluateCaseWithReference(
 
   return base;
 }
+
+export interface SequentialSuiteItem {
+  id: string;
+  label: string;
+  stdin: string;
+  needsRef: boolean;
+}
+
+export interface SequentialSuiteOutcome {
+  studentResults: Array<RunResult | null>;
+  refResults: Array<RunResult | null>;
+  skippedIndices: number[];
+  timeoutCount: number;
+  stoppedByTimeouts: boolean;
+  cancelled: boolean;
+}
+
+/**
+ * Execute sequential test items, stopping immediately after `maxTimeouts`
+ * timeouts and marking all remaining tests as skipped so infinite loops finish
+ * in seconds.
+ */
+export async function runSequentialSuiteWithTimeoutCutoff(params: {
+  items: SequentialSuiteItem[];
+  limitMs: number;
+  maxTimeouts?: number;
+  signal?: AbortSignal;
+  runStudent: (stdin: string, limitMs: number, signal?: AbortSignal) => Promise<RunResult>;
+  runRef: (stdin: string, limitMs: number, signal?: AbortSignal) => Promise<RunResult>;
+  onProgress?: (index: number, item: SequentialSuiteItem) => void;
+}): Promise<SequentialSuiteOutcome> {
+  const {
+    items,
+    limitMs,
+    maxTimeouts = 2,
+    signal,
+    runStudent,
+    runRef,
+    onProgress,
+  } = params;
+
+  const studentResults: Array<RunResult | null> = new Array(items.length).fill(null);
+  const refResults: Array<RunResult | null> = new Array(items.length).fill(null);
+  const skippedIndices: number[] = [];
+  let timeoutCount = 0;
+  let stoppedByTimeouts = false;
+
+  for (let i = 0; i < items.length; i++) {
+    if (signal?.aborted) {
+      return {
+        studentResults,
+        refResults,
+        skippedIndices,
+        timeoutCount,
+        stoppedByTimeouts,
+        cancelled: true,
+      };
+    }
+
+    const item = items[i];
+    onProgress?.(i, item);
+
+    const uRes = await runStudent(item.stdin, limitMs, signal);
+    if (signal?.aborted || uRes.cancelled) {
+      return {
+        studentResults,
+        refResults,
+        skippedIndices,
+        timeoutCount,
+        stoppedByTimeouts,
+        cancelled: true,
+      };
+    }
+    studentResults[i] = uRes;
+
+    if (uRes.timedOut) {
+      timeoutCount++;
+      refResults[i] = {
+        stdout: '(Not run — student solution timed out)',
+        stderr: '',
+        error: null,
+        timedOut: false,
+        durationMs: 0,
+      };
+      if (timeoutCount >= maxTimeouts) {
+        stoppedByTimeouts = true;
+        for (let k = i + 1; k < items.length; k++) {
+          skippedIndices.push(k);
+        }
+        break;
+      }
+      continue;
+    }
+
+    if (item.needsRef) {
+      const rRes = await runRef(item.stdin, limitMs, signal);
+      if (signal?.aborted || rRes.cancelled) {
+        return {
+          studentResults,
+          refResults,
+          skippedIndices,
+          timeoutCount,
+          stoppedByTimeouts,
+          cancelled: true,
+        };
+      }
+      refResults[i] = rRes;
+    }
+  }
+
+  return {
+    studentResults,
+    refResults,
+    skippedIndices,
+    timeoutCount,
+    stoppedByTimeouts,
+    cancelled: false,
+  };
+}
+
+/**
+ * Find the cutoff index for batch results once `maxTimeouts` timeouts have been observed.
+ */
+export function findTimeoutCutoffIndex(
+  results: Array<RunResult | null | undefined>,
+  maxTimeouts = 2
+): number | null {
+  let seen = 0;
+  for (let i = 0; i < results.length; i++) {
+    if (results[i]?.timedOut) {
+      seen++;
+      if (seen >= maxTimeouts) {
+        return i;
+      }
+    }
+  }
+  return null;
+}

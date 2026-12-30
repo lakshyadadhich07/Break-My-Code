@@ -122,6 +122,7 @@ export function AddCodeScreen({
       studentStyle: nextStyle,
       demoTestPlan: null,
     };
+    if (nextStyle !== input.studentStyle) onInvalidatePlan();
     const { sig, confirmed } = deriveActiveSignature(updated);
     onChange({ ...updated, methodSignature: sig, signatureConfirmed: confirmed });
   };
@@ -136,11 +137,13 @@ export function AddCodeScreen({
       studentStyle: nextStyle,
       demoTestPlan: null,
     };
+    if (nextStyle !== input.studentStyle) onInvalidatePlan();
     const { sig, confirmed } = deriveActiveSignature(updated);
     onChange({ ...updated, methodSignature: sig, signatureConfirmed: confirmed });
   };
 
   const handleStudentStyleToggle = (style: CodeStyle) => {
+    if (style !== input.studentStyle) onInvalidatePlan();
     const nextCode = isStarterOrEmpty(input.studentCode, 'student')
       ? getStarterCode(input.studentLang, 'student', style)
       : input.studentCode;
@@ -156,6 +159,7 @@ export function AddCodeScreen({
   };
 
   const handleCorrectLangChange = (lang: SupportedLanguage) => {
+    onInvalidatePlan();
     const nextCode = isStarterOrEmpty(input.correctCode, 'correct')
       ? getStarterCode(lang, 'correct', input.correctStyle)
       : input.correctCode;
@@ -174,6 +178,7 @@ export function AddCodeScreen({
   };
 
   const handleCorrectCodeChange = (code: string) => {
+    onInvalidatePlan();
     const nextStyle = input.correctStyleManual
       ? input.correctStyle
       : detectCodeStyle(code, input.correctLang);
@@ -188,6 +193,7 @@ export function AddCodeScreen({
   };
 
   const handleCorrectStyleToggle = (style: CodeStyle) => {
+    onInvalidatePlan();
     const nextCode = isStarterOrEmpty(input.correctCode, 'correct')
       ? getStarterCode(input.correctLang, 'correct', style)
       : input.correctCode;
@@ -462,13 +468,14 @@ export function AddCodeScreen({
                     rows={3}
                     aria-describedby="input-format-help"
                     value={input.inputFormatAndConstraints}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      onInvalidatePlan();
                       onChange({
                         ...input,
                         inputFormatAndConstraints: e.target.value,
                         demoTestPlan: null,
-                      })
-                    }
+                      });
+                    }}
                     placeholder="Example: Line 1 has n (1 <= n <= 2*10^5). Line 2 has n integers a[i] (-10^4 <= a[i] <= 10^4)."
                   />
                   <p id="input-format-help" className="field-help">
@@ -485,13 +492,14 @@ export function AddCodeScreen({
                     rows={2}
                     aria-describedby="output-format-help"
                     value={input.outputFormat}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      onInvalidatePlan();
                       onChange({
                         ...input,
                         outputFormat: e.target.value,
                         demoTestPlan: null,
-                      })
-                    }
+                      });
+                    }}
                     placeholder="Example: Print a single integer, the maximum sum (or elements in any order)."
                   />
                   <p id="output-format-help" className="field-help">

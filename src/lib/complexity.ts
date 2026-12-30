@@ -1,5 +1,10 @@
 import type { CoachResponse, ConfidenceLevel, TleRisk } from './aiCoach.ts';
-import type { RunResult, SizeParamSpec, SupportedLanguage } from './types.ts';
+import {
+  type PythonExecRunner,
+  runGeneratorInWorker,
+  runValidatorInWorker,
+} from './testPlanner.ts';
+import type { RunResult, SizeParamSpec, SupportedLanguage, TestPlan } from './types.ts';
 
 export interface TimingSample {
   n: number;
@@ -16,9 +21,14 @@ export type GrowthModelId = 'O(n)' | 'O(n log n)' | 'O(n^2)' | 'O(n^3)' | 'O(2^n
 
 export interface GrowthModelFit {
   id: GrowthModelId;
-  /** Predicted runtime in ms at sizeParam.max (null if overflows / unrealistic for large n). */
+  baselineMs: number;
+  slope: number;
+  rSquared: number;
+  signalNrmse: number;
+  fitsData: boolean;
+  /** Predicted runtime in ms at sizeParam.max (null if overflows / unrealistic / does not fit). */
   predictedMaxMs: number | null;
-  /** Normalized root-mean-square error against measured points. */
+  /** Normalized root-mean-square error against signal above baseline. */
   normalizedError: number;
 }
 
@@ -38,7 +48,9 @@ export interface UnifiedTleAnalysis {
   measuredMaxTimeout: boolean;
   signalsDisagree: boolean;
   disagreementReason: string | null;
+  cannotSeparateReason: string | null;
   multipleSizeVariables: string[];
+  speedOnly: boolean;
   summary: string;
 }
 
@@ -51,8 +63,8 @@ export interface OutputDiffSummary {
 }
 
 /**
- * Pick doubling sizes inside [min, max] suitable for empirical complexity probing.
- * Limits sizes for exponential / tiny problems cleanly.
+ * Pick initial doubling sizes inside [min, max] when static batch sizes are needed
+ * (e.g. single-batch server execution within Judge0 budget).
  */
 export function buildDoublingBenchmarkSizes(
   sizeParam: SizeParamSpec | null
@@ -71,13 +83,14 @@ export function buildDoublingBenchmarkSizes(
     return [...new Set(raw)].sort((a, b) => a - b);
   }
 
-  const cap = Math.min(maxN, 1600);
-  const candidates = [50, 100, 200, 400, 800, 1600]
+  // Span broadly up to 12,800 so compiled programs rise above startup overhead too.
+  const cap = Math.min(maxN, 12_800);
+  const candidates = [200, 800, 3200, 12_800]
     .map((s) => Math.max(minN, Math.min(cap, s)))
     .filter((s, idx, arr) => arr.indexOf(s) === idx && s <= cap);
 
   if (candidates.length >= 3) {
-    return candidates.slice(0, 4);
+    return candidates;
   }
 
   const fallback = [
@@ -87,6 +100,175 @@ export function buildDoublingBenchmarkSizes(
     cap,
   ];
   return [...new Set(fallback)].sort((a, b) => a - b);
+}
+
+/**
+ * Build adaptive candidate sizes growing by ~2x until constrained by maxN.
+ */
+export function buildAdaptiveDoublingSequence(
+  sizeParam: SizeParamSpec | null
+): number[] {
+  if (!sizeParam) return [];
+  const minN = Math.max(1, sizeParam.min);
+  const maxN = Math.max(minN, sizeParam.max);
+
+  if (maxN <= 32) {
+    return buildDoublingBenchmarkSizes(sizeParam);
+  }
+
+  const seq: number[] = [];
+  let cur = Math.max(minN, Math.min(maxN, 200));
+  const hardCap = Math.min(maxN, 102_400);
+  while (cur <= hardCap) {
+    if (seq[seq.length - 1] !== cur) {
+      seq.push(cur);
+    }
+    if (cur >= hardCap) break;
+    cur = Math.min(hardCap, cur * 2);
+  }
+  return seq;
+}
+
+/**
+ * Adaptively run repeated doubling-size benchmarks in Python/Pyodide, growing
+ * input size until signal rises cleanly above startup overhead or a time budget
+ * is reached.
+ */
+export async function measureAdaptiveDoublingTimings(params: {
+  runner: PythonExecRunner;
+  plan: TestPlan;
+  executableCode: string;
+  timeLimitSec: number;
+  signal?: AbortSignal;
+  totalBudgetMs?: number;
+  targetSignalMs?: number;
+  onSample?: (samples: TimingSample[]) => void;
+}): Promise<{
+  samples: TimingSample[];
+  stoppedEarlyReason: string | null;
+  timedOut: boolean;
+  cancelled: boolean;
+}> {
+  const {
+    runner,
+    plan,
+    executableCode,
+    timeLimitSec,
+    signal,
+    totalBudgetMs = 2400,
+    targetSignalMs = 120,
+    onSample,
+  } = params;
+
+  const sizes = buildAdaptiveDoublingSequence(plan.sizeParam);
+  const samples: TimingSample[] = [];
+  const perRunTimeoutMs = Math.min(1200, Math.max(400, Math.round(timeLimitSec * 1000)));
+
+  let cumulativeExecMs = 0;
+  let baselineMedianMs: number | null = null;
+  let distinctSizesRun = 0;
+
+  for (const sz of sizes) {
+    if (signal?.aborted) {
+      return { samples, stoppedEarlyReason: 'Cancelled', timedOut: false, cancelled: true };
+    }
+
+    const sizeMedians: number[] = [];
+    for (let rep = 0; rep < 2; rep++) {
+      if (signal?.aborted) {
+        return { samples, stoppedEarlyReason: 'Cancelled', timedOut: false, cancelled: true };
+      }
+      const gen = await runGeneratorInWorker(
+        runner,
+        plan.generatorCode,
+        700 + sz * 10 + rep,
+        sz,
+        'random',
+        signal
+      );
+      if (gen.cancelled) {
+        return { samples, stoppedEarlyReason: 'Cancelled', timedOut: false, cancelled: true };
+      }
+      if (gen.error || gen.inputText === null || gen.inputText.length > 2_400_000) {
+        continue;
+      }
+      const val = await runValidatorInWorker(
+        runner,
+        plan.validatorCode,
+        gen.inputText,
+        signal
+      );
+      if (val.cancelled) {
+        return { samples, stoppedEarlyReason: 'Cancelled', timedOut: false, cancelled: true };
+      }
+      if (val.error || !val.valid) {
+        continue;
+      }
+
+      const res = await runner.run(executableCode, gen.inputText, perRunTimeoutMs, signal);
+      if (res.cancelled) {
+        return { samples, stoppedEarlyReason: 'Cancelled', timedOut: false, cancelled: true };
+      }
+
+      cumulativeExecMs += res.durationMs;
+      samples.push({ n: sz, durationMs: res.durationMs });
+      sizeMedians.push(res.durationMs);
+      onSample?.([...samples]);
+
+      if (res.timedOut) {
+        return {
+          samples,
+          stoppedEarlyReason: `Timed out at benchmark size ${sz}.`,
+          timedOut: true,
+          cancelled: false,
+        };
+      }
+      if (res.error) {
+        return {
+          samples,
+          stoppedEarlyReason: `Runtime error at benchmark size ${sz}: ${res.error}`,
+          timedOut: false,
+          cancelled: false,
+        };
+      }
+      if (cumulativeExecMs >= totalBudgetMs) {
+        break;
+      }
+    }
+
+    if (sizeMedians.length > 0) {
+      distinctSizesRun++;
+      const med =
+        sizeMedians.reduce((a, b) => a + b, 0) / sizeMedians.length;
+      if (baselineMedianMs === null) {
+        baselineMedianMs = med;
+      }
+      const signalAboveBaseline = Math.max(0, med - baselineMedianMs);
+
+      if (cumulativeExecMs >= totalBudgetMs) {
+        return {
+          samples,
+          stoppedEarlyReason: null,
+          timedOut: false,
+          cancelled: false,
+        };
+      }
+
+      if (
+        distinctSizesRun >= 4 &&
+        (signalAboveBaseline >= targetSignalMs || med >= 220)
+      ) {
+        return {
+          samples,
+          stoppedEarlyReason: null,
+          timedOut: false,
+          cancelled: false,
+        };
+      }
+    }
+  }
+
+  return { samples, stoppedEarlyReason: null, timedOut: false, cancelled: false };
 }
 
 /**
@@ -131,7 +313,6 @@ export function detectMultipleSizeVariables(constraints: string): string[] {
     { name: 'E', pattern: /\b[Ee]\b/ },
   ];
 
-  // Match bound comparisons referencing variables like `1 <= m <= 10^5` or `n, m <=`
   const boundMatches = new Set<string>();
   for (const c of candidates) {
     const boundRegex = new RegExp(
@@ -162,55 +343,95 @@ function evalBasis(model: GrowthModelId, n: number): number | null {
   }
 }
 
+const MIN_SIGNAL_SPREAD_MS = 20;
+const HIGH_CONFIDENCE_SIGNAL_MS = 60;
+
 function fitSingleModel(
   model: GrowthModelId,
   points: TimingPoint[],
   maxN: number
 ): GrowthModelFit | null {
-  const basisVals: number[] = [];
+  if (points.length < 3) return null;
+
+  const xs: number[] = [];
+  const ys: number[] = [];
   for (const p of points) {
     const b = evalBasis(model, p.n);
     if (b === null || !Number.isFinite(b)) return null;
-    basisVals.push(b);
+    xs.push(b);
+    ys.push(p.durationMs);
   }
 
-  // Fit T(n) = baseline + slope * f(n) with baseline = min(observed) >= 0 clamped
-  const minObs = Math.min(...points.map((p) => p.durationMs));
-  const minBasis = basisVals[0];
-  let num = 0;
-  let den = 0;
-  for (let i = 0; i < points.length; i++) {
-    const db = Math.max(0, basisVals[i] - minBasis);
-    const dt = Math.max(0, points[i].durationMs - minObs);
-    num += db * dt;
-    den += db * db;
-  }
-  const slope = den > 0 ? num / den : 0;
+  const k = points.length;
+  const meanX = xs.reduce((a, b) => a + b, 0) / k;
+  const meanY = ys.reduce((a, b) => a + b, 0) / k;
 
-  let sqErr = 0;
-  const meanY =
-    points.reduce((acc, p) => acc + p.durationMs, 0) / Math.max(1, points.length);
-  for (let i = 0; i < points.length; i++) {
-    const pred = minObs + slope * Math.max(0, basisVals[i] - minBasis);
-    const diff = pred - points[i].durationMs;
-    sqErr += diff * diff;
+  let cov = 0;
+  let varX = 0;
+  let sst = 0;
+  for (let i = 0; i < k; i++) {
+    const dx = xs[i] - meanX;
+    const dy = ys[i] - meanY;
+    cov += dx * dy;
+    varX += dx * dx;
+    sst += dy * dy;
   }
-  const rmse = Math.sqrt(sqErr / Math.max(1, points.length));
-  const normalizedError = rmse / Math.max(1, meanY);
+
+  // Two-parameter OLS T(n) = baseline + slope * f(n), clamped to non-negative overhead and slope
+  let slope = varX > 0 ? Math.max(0, cov / varX) : 0;
+  let baselineMs = meanY - slope * meanX;
+  if (baselineMs < 0) {
+    baselineMs = 0;
+    let xx = 0;
+    let xy = 0;
+    for (let i = 0; i < k; i++) {
+      xx += xs[i] * xs[i];
+      xy += xs[i] * ys[i];
+    }
+    slope = xx > 0 ? Math.max(0, xy / xx) : 0;
+  }
+
+  let sse = 0;
+  for (let i = 0; i < k; i++) {
+    const pred = baselineMs + slope * xs[i];
+    const diff = pred - ys[i];
+    sse += diff * diff;
+  }
+
+  const minY = Math.min(...ys);
+  const maxY = Math.max(...ys);
+  const spreadMs = maxY - minY;
+  const rmse = Math.sqrt(sse / k);
+  const signalNrmse = spreadMs > 0 ? rmse / spreadMs : 1;
+  const rSquared = sst > 0 ? Math.max(0, 1 - sse / sst) : 0;
 
   const maxBasis = evalBasis(model, maxN);
-  const predictedMaxMs =
+  const rawPredMax =
     maxBasis === null
       ? model === 'O(2^n)' && slope > 0
         ? Number.POSITIVE_INFINITY
         : null
-      : Math.round(minObs + slope * Math.max(0, maxBasis - minBasis));
+      : Math.round(baselineMs + slope * maxBasis);
+
+  const finitePred =
+    rawPredMax !== null && Number.isFinite(rawPredMax) ? rawPredMax : null;
+
+  const fitsData =
+    spreadMs >= MIN_SIGNAL_SPREAD_MS &&
+    slope > 0 &&
+    rSquared >= 0.96 &&
+    signalNrmse <= 0.03 &&
+    (finitePred !== null || model === 'O(2^n)');
 
   return {
     id: model,
-    predictedMaxMs:
-      predictedMaxMs !== null && Number.isFinite(predictedMaxMs) ? predictedMaxMs : null,
-    normalizedError,
+    baselineMs: Math.round(baselineMs * 10) / 10,
+    slope,
+    rSquared: Math.round(rSquared * 1000) / 1000,
+    signalNrmse: Math.round(signalNrmse * 1000) / 1000,
+    fitsData,
+    predictedMaxMs: fitsData ? finitePred : null,
+    normalizedError: Math.round(signalNrmse * 1000) / 1000,
   };
 }
 
@@ -256,6 +477,8 @@ export function computeUnifiedTleAnalysis(params: {
   language: SupportedLanguage;
   constraintsText: string;
   measuredMaxStressResult?: RunResult | null;
+  suiteTimedOut?: boolean;
+  failsCorrectness?: boolean;
   aiAnalysis?: CoachResponse | null;
 }): UnifiedTleAnalysis {
   const {
@@ -265,17 +488,20 @@ export function computeUnifiedTleAnalysis(params: {
     language,
     constraintsText,
     measuredMaxStressResult,
+    suiteTimedOut = false,
+    failsCorrectness = false,
     aiAnalysis,
   } = params;
 
   const limitMs = Math.max(250, timeLimitSec * 1000);
-  const measuredMaxTimeout = Boolean(measuredMaxStressResult?.timedOut);
+  const measuredMaxTimeout =
+    Boolean(measuredMaxStressResult?.timedOut) || Boolean(suiteTimedOut);
   const multipleSizeVariables = detectMultipleSizeVariables(constraintsText);
 
   const models: GrowthModelId[] = ['O(n)', 'O(n log n)', 'O(n^2)', 'O(n^3)', 'O(2^n)'];
   const modelFits: GrowthModelFit[] = [];
 
-  if (points.length >= 2) {
+  if (points.length >= 3) {
     for (const m of models) {
       const fit = fitSingleModel(m, points, maxN);
       if (fit) modelFits.push(fit);
@@ -288,15 +514,49 @@ export function computeUnifiedTleAnalysis(params: {
   const sizeSpread =
     points.length >= 2 ? points[points.length - 1].n / Math.max(1, points[0].n) : 1;
 
-  // Pick lowest normalized error, preferring simpler model if near-tie
-  const sortedFits = [...modelFits].sort((a, b) => a.normalizedError - b.normalizedError);
-  const bestFit = spreadMs >= 4 && sortedFits.length > 0 ? sortedFits[0] : null;
+  const validFits = modelFits
+    .filter((f) => f.fitsData)
+    .sort((a, b) => a.signalNrmse - b.signalNrmse);
+
+  let bestFit: GrowthModelFit | null = null;
+  let cannotSeparateReason: string | null = null;
+
+  if (points.length >= 3 && spreadMs < MIN_SIGNAL_SPREAD_MS) {
+    cannotSeparateReason =
+      `Timings rose only ${Math.round(spreadMs)} ms above baseline (< ${MIN_SIGNAL_SPREAD_MS} ms), which cannot separate complexity curves from startup overhead.`;
+  } else if (validFits.length >= 2) {
+    const first = validFits[0];
+    const second = validFits[1];
+    const errorGap = second.signalNrmse - first.signalNrmse;
+    const errorRatio = second.signalNrmse / Math.max(0.005, first.signalNrmse);
+    if (errorGap < 0.035 && errorRatio < 1.8) {
+      cannotSeparateReason = `Measured timings cannot clearly separate ${first.id} from ${second.id}.`;
+    } else {
+      bestFit = first;
+    }
+  } else if (validFits.length === 1) {
+    bestFit = validFits[0];
+  } else if (points.length >= 3 && spreadMs >= MIN_SIGNAL_SPREAD_MS) {
+    cannotSeparateReason = 'None of the standard complexity curves fit the measured timings closely.';
+  }
+
   const extrapolatedMaxMs = bestFit?.predictedMaxMs ?? null;
 
   let empiricalConfidence: ConfidenceLevel = 'low';
-  if (points.length >= 4 && spreadMs >= 15 && sizeSpread >= 4 && multipleSizeVariables.length === 0) {
+  if (
+    bestFit !== null &&
+    points.length >= 4 &&
+    spreadMs >= HIGH_CONFIDENCE_SIGNAL_MS &&
+    sizeSpread >= 4 &&
+    multipleSizeVariables.length === 0
+  ) {
     empiricalConfidence = 'high';
-  } else if (points.length >= 3 && spreadMs >= 5 && sizeSpread >= 2) {
+  } else if (
+    bestFit !== null &&
+    points.length >= 3 &&
+    spreadMs >= MIN_SIGNAL_SPREAD_MS &&
+    sizeSpread >= 2
+  ) {
     empiricalConfidence = 'medium';
   }
 
@@ -309,8 +569,6 @@ export function computeUnifiedTleAnalysis(params: {
     else if (extrapolatedMaxMs >= limitMs * 0.45) empiricalRisk = 'risky';
     else empiricalRisk = 'likely_pass';
   } else if (bestFit?.id === 'O(2^n)' && maxN > 30) {
-    empiricalRisk = 'likely_tle';
-  } else if (points.length > 0 && maxTime > limitMs * 0.9) {
     empiricalRisk = 'likely_tle';
   }
 
@@ -338,7 +596,7 @@ export function computeUnifiedTleAnalysis(params: {
 
   if (measuredMaxTimeout && (aiRisk === 'likely_pass' || aiRisk === 'risky')) {
     signalsDisagree = true;
-    disagreementReason = `Measured execution at max size (n=${maxN.toLocaleString()}) timed out, overriding the ${aiRisk.replace('_', ' ')} static estimate.`;
+    disagreementReason = `Measured execution timed out against the ${timeLimitSec}s limit, overriding the ${aiRisk.replace('_', ' ')} static estimate.`;
   } else if (
     measuredMaxStressResult &&
     !measuredMaxStressResult.timedOut &&
@@ -354,24 +612,31 @@ export function computeUnifiedTleAnalysis(params: {
       (empiricalRisk === 'likely_tle' && aiRisk === 'likely_pass'))
   ) {
     signalsDisagree = true;
-    disagreementReason = `Measured timings suggest ${empiricalRisk.replace('_', ' ')} (best fit ${bestFit?.id ?? 'flat'}), while static analysis (${aiAnalysis?.time_complexity || 'unknown'}) suggests ${aiRisk.replace('_', ' ')}.`;
+    disagreementReason = `Measured timings suggest ${empiricalRisk.replace('_', ' ')} (best fit ${bestFit?.id ?? 'uncertain'}), while static analysis (${aiAnalysis?.time_complexity || 'unknown'}) suggests ${aiRisk.replace('_', ' ')}.`;
   }
 
   let finalVerdict: TleRisk = 'unknown';
   let finalConfidence: ConfidenceLevel = 'low';
 
   if (measuredMaxTimeout) {
-    // Hard rule: a measured timeout at maximum size beats any estimate.
+    // Hard rule: a measured timeout beats any estimate.
     finalVerdict = 'likely_tle';
     finalConfidence = 'high';
-  } else if (measuredMaxStressResult && !measuredMaxStressResult.error && measuredMaxStressResult.durationMs > 0) {
-    // We have a real run at max size that did NOT time out
+  } else if (
+    measuredMaxStressResult &&
+    !measuredMaxStressResult.error &&
+    measuredMaxStressResult.durationMs > 0
+  ) {
     if (measuredMaxStressResult.durationMs >= limitMs * 0.75 || aiRisk === 'likely_tle') {
       finalVerdict = 'risky';
       finalConfidence = signalsDisagree ? 'low' : 'medium';
     } else {
       finalVerdict = empiricalRisk === 'risky' || aiRisk === 'risky' ? 'risky' : 'likely_pass';
-      finalConfidence = signalsDisagree ? 'medium' : 'high';
+      finalConfidence = signalsDisagree
+        ? 'medium'
+        : empiricalConfidence === 'high' || aiRisk !== 'unknown'
+          ? 'high'
+          : 'medium';
     }
   } else if (aiRisk === 'likely_tle' || empiricalRisk === 'likely_tle') {
     finalVerdict = 'likely_tle';
@@ -384,28 +649,30 @@ export function computeUnifiedTleAnalysis(params: {
   } else if (aiRisk !== 'unknown' && empiricalRisk !== 'unknown') {
     finalVerdict = aiRisk === 'risky' || empiricalRisk === 'risky' ? 'risky' : 'likely_pass';
     finalConfidence =
-      empiricalConfidence === 'high' || aiConfidence === 'high'
+      empiricalConfidence === 'high' && aiConfidence === 'high'
         ? 'high'
-        : empiricalConfidence === 'medium' || aiConfidence === 'medium'
+        : empiricalConfidence === 'medium' || aiConfidence === 'medium' || aiConfidence === 'high'
           ? 'medium'
           : 'low';
   } else if (aiRisk !== 'unknown') {
     finalVerdict = aiRisk;
-    finalConfidence = aiConfidence || 'medium';
+    // Never upgrade tiny empirical timings to high confidence if AI wasn't high
+    finalConfidence = aiConfidence === 'high' ? 'high' : aiConfidence || 'medium';
   } else if (empiricalRisk !== 'unknown') {
     finalVerdict = empiricalRisk;
     finalConfidence = empiricalConfidence;
   }
 
+  const speedNotePrefix = failsCorrectness ? 'Speed only (code fails correctness): ' : '';
   const summary = measuredMaxTimeout
-    ? `Timed out at maximum size (n=${maxN.toLocaleString()}) against the ${timeLimitSec}s limit.`
+    ? `${speedNotePrefix}Timed out against the ${timeLimitSec}s time limit.`
     : finalVerdict === 'likely_tle'
-      ? `Estimated to exceed the ${timeLimitSec}s time limit at n=${maxN.toLocaleString()}.`
+      ? `${speedNotePrefix}Estimated to exceed the ${timeLimitSec}s time limit at n=${maxN.toLocaleString()}.`
       : finalVerdict === 'risky'
-        ? `Close to the ${timeLimitSec}s time limit at n=${maxN.toLocaleString()}.`
+        ? `${speedNotePrefix}Close to the ${timeLimitSec}s time limit at n=${maxN.toLocaleString()}.`
         : finalVerdict === 'likely_pass'
-          ? `Expected to pass well within the ${timeLimitSec}s time limit at n=${maxN.toLocaleString()}.`
-          : 'Not enough timing or complexity data yet to determine time-limit risk.';
+          ? `${speedNotePrefix}Expected to run within the ${timeLimitSec}s time limit at n=${maxN.toLocaleString()}.`
+          : `${speedNotePrefix}Not enough timing separation yet to determine time-limit risk confidently.`;
 
   return {
     points,
@@ -423,7 +690,9 @@ export function computeUnifiedTleAnalysis(params: {
     measuredMaxTimeout,
     signalsDisagree,
     disagreementReason,
+    cannotSeparateReason,
     multipleSizeVariables,
+    speedOnly: Boolean(failsCorrectness),
     summary,
   };
 }

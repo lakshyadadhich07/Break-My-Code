@@ -17,6 +17,7 @@ import {
   aggregateMedianTimings,
   buildDoublingBenchmarkSizes,
   computeUnifiedTleAnalysis,
+  measureAdaptiveDoublingTimings,
 } from '../lib/complexity.ts';
 import {
   Judge0QuotaError,
@@ -38,6 +39,8 @@ interface SpeedLabPanelProps {
   initialSamples?: TimingSample[];
   benchmarkNote?: string | null;
   maxStressResult?: RunResult | null;
+  suiteTimedOut?: boolean;
+  failsCorrectness?: boolean;
   aiAnalysis?: CoachResponse | null;
   aiAnalysisLoading?: boolean;
   aiAnalysisError?: string | null;
@@ -46,7 +49,22 @@ interface SpeedLabPanelProps {
   onRequestAiAnalysis?: (points: TimingPoint[]) => void;
 }
 
-function tleRiskBadge(risk: TleRisk): { label: string; cls: string } {
+function tleRiskBadge(
+  risk: TleRisk,
+  speedOnly: boolean
+): { label: string; cls: string } {
+  if (speedOnly) {
+    switch (risk) {
+      case 'likely_pass':
+        return { label: 'Within limit (speed only)', cls: 'verdict-risky' };
+      case 'risky':
+        return { label: 'Risky runtime (speed only)', cls: 'verdict-risky' };
+      case 'likely_tle':
+        return { label: 'Likely TLE (speed only)', cls: 'verdict-fail' };
+      default:
+        return { label: 'Uncertain (speed only)', cls: 'verdict-unknown' };
+    }
+  }
   switch (risk) {
     case 'likely_pass':
       return { label: 'Likely Passes', cls: 'verdict-pass' };
@@ -70,6 +88,8 @@ export function SpeedLabPanel({
   initialSamples = [],
   benchmarkNote,
   maxStressResult,
+  suiteTimedOut = false,
+  failsCorrectness = false,
   aiAnalysis,
   aiAnalysisLoading = false,
   aiAnalysisError,
@@ -120,9 +140,21 @@ export function SpeedLabPanel({
         language,
         constraintsText,
         measuredMaxStressResult: maxStressResult,
+        suiteTimedOut,
+        failsCorrectness,
         aiAnalysis,
       }),
-    [points, maxConstraintN, timeLimitSec, language, constraintsText, maxStressResult, aiAnalysis]
+    [
+      points,
+      maxConstraintN,
+      timeLimitSec,
+      language,
+      constraintsText,
+      maxStressResult,
+      suiteTimedOut,
+      failsCorrectness,
+      aiAnalysis,
+    ]
   );
 
   const sliderEstimate = useMemo(() => {
@@ -134,10 +166,22 @@ export function SpeedLabPanel({
       language,
       constraintsText,
       measuredMaxStressResult: null,
+      suiteTimedOut: false,
+      failsCorrectness,
       aiAnalysis,
     });
     return sliderAnalysis.extrapolatedMaxMs;
-  }, [sliderN, maxConstraintN, unified.extrapolatedMaxMs, points, timeLimitSec, language, constraintsText, aiAnalysis]);
+  }, [
+    sliderN,
+    maxConstraintN,
+    unified.extrapolatedMaxMs,
+    points,
+    timeLimitSec,
+    language,
+    constraintsText,
+    failsCorrectness,
+    aiAnalysis,
+  ]);
 
   const runBenchmark = async () => {
     if (!isDriverReady) {
@@ -163,62 +207,55 @@ export function SpeedLabPanel({
     setLocalBench({ source: initialSamples, data: [] });
 
     try {
-      const inputs: Array<{ size: number; stdin: string }> = [];
-      for (const size of benchSizes) {
-        for (let rep = 0; rep < 2; rep++) {
-          if (controller.signal.aborted) break;
-          const seed = 700 + size * 10 + rep;
-          const gen = await runGeneratorInWorker(
-            pyodideRunner,
-            testPlan.generatorCode,
-            seed,
-            size,
-            'random',
-            controller.signal
-          );
-          if (controller.signal.aborted || gen.cancelled) return;
-          if (gen.error || gen.inputText === null) {
-            setError(gen.error || `Failed to generate benchmark input at size=${size}`);
-            return;
-          }
-
-          const val = await runValidatorInWorker(
-            pyodideRunner,
-            testPlan.validatorCode,
-            gen.inputText,
-            controller.signal
-          );
-          if (controller.signal.aborted || val.cancelled) return;
-          if (!val.valid) {
-            setError(`Generated benchmark input at size=${size} failed validation: ${val.reason}`);
-            return;
-          }
-
-          inputs.push({ size, stdin: gen.inputText });
-        }
-      }
-
-      if (controller.signal.aborted || inputs.length === 0) return;
-
-      const measured: TimingSample[] = [];
+      let measured: TimingSample[] = [];
       if (language === 'python') {
-        for (const item of inputs) {
-          if (controller.signal.aborted) break;
-          const res = await pyodideRunner.run(
-            executableCode,
-            item.stdin,
-            Math.max(1000, timeLimitSec * 1000),
-            controller.signal
-          );
-          if (controller.signal.aborted || res.cancelled) break;
-          if (res.error) {
-            setError(`Failed at size=${item.size}: ${res.error}`);
-            break;
-          }
-          measured.push({ n: item.size, durationMs: res.durationMs });
-          setLocalBench({ source: initialSamples, data: [...measured] });
+        const adaptive = await measureAdaptiveDoublingTimings({
+          runner: pyodideRunner,
+          plan: testPlan,
+          executableCode,
+          timeLimitSec,
+          signal: controller.signal,
+          onSample: (partial) => {
+            setLocalBench({ source: initialSamples, data: partial });
+          },
+        });
+        if (controller.signal.aborted || adaptive.cancelled) return;
+        measured = adaptive.samples;
+        if (adaptive.stoppedEarlyReason) {
+          setError(adaptive.stoppedEarlyReason);
         }
+        setLocalBench({ source: initialSamples, data: measured });
       } else {
+        const inputs: Array<{ size: number; stdin: string }> = [];
+        for (const size of benchSizes) {
+          for (let rep = 0; rep < 2; rep++) {
+            if (controller.signal.aborted) break;
+            const seed = 700 + size * 10 + rep;
+            const gen = await runGeneratorInWorker(
+              pyodideRunner,
+              testPlan.generatorCode,
+              seed,
+              size,
+              'random',
+              controller.signal
+            );
+            if (controller.signal.aborted || gen.cancelled) return;
+            if (gen.error || gen.inputText === null || gen.inputText.length > 2_400_000) {
+              continue;
+            }
+            const val = await runValidatorInWorker(
+              pyodideRunner,
+              testPlan.validatorCode,
+              gen.inputText,
+              controller.signal
+            );
+            if (controller.signal.aborted || val.cancelled) return;
+            if (!val.valid) continue;
+            inputs.push({ size, stdin: gen.inputText });
+          }
+        }
+        if (controller.signal.aborted || inputs.length === 0) return;
+
         const batchResults = await judge0Runner.runBatch(
           language,
           executableCode,
@@ -265,7 +302,10 @@ export function SpeedLabPanel({
     setIsRunning(false);
   };
 
-  const badge = tleRiskBadge(unified.finalVerdict);
+  const badge = tleRiskBadge(unified.finalVerdict, unified.speedOnly);
+  const fittingModels = unified.bestFitModel
+    ? unified.modelFits.filter((fit) => fit.fitsData && fit.id === unified.bestFitModel)
+    : unified.modelFits.filter((fit) => fit.fitsData);
   const limitMs = Math.round(timeLimitSec * 1000);
   const maxY = Math.max(
     limitMs * 1.15,
@@ -363,17 +403,25 @@ export function SpeedLabPanel({
             )}
           </div>
 
-          {unified.modelFits.length > 0 && (
+          {(unified.modelFits.length > 0 || unified.cannotSeparateReason) && (
             <div className="complexity-fits-row">
               <span className="detect-pill">
-                Empirical fit: {unified.bestFitModel ?? 'Insufficient spread'} (confidence: {unified.empiricalConfidence})
+                Empirical fit: {unified.bestFitModel ?? 'Uncertain'} (confidence:{' '}
+                {unified.bestFitModel ? unified.empiricalConfidence : 'low'})
               </span>
-              {unified.modelFits.slice(0, 4).map((fit) => (
+              {fittingModels.map((fit) => (
                 <span key={fit.id} className="detect-pill">
-                  {fit.id} @ max: {fit.predictedMaxMs !== null ? `${fit.predictedMaxMs.toLocaleString()} ms` : 'overflow'}
+                  {fit.id} @ max:{' '}
+                  {fit.predictedMaxMs !== null
+                    ? `${fit.predictedMaxMs.toLocaleString()} ms`
+                    : 'overflow'}
                 </span>
               ))}
             </div>
+          )}
+
+          {unified.cannotSeparateReason && (
+            <p className="field-help">{unified.cannotSeparateReason}</p>
           )}
         </div>
       </div>
@@ -393,6 +441,15 @@ export function SpeedLabPanel({
           <p style={{ margin: 0, fontWeight: 700, fontSize: '0.92rem' }}>
             {unified.summary}
           </p>
+
+          {unified.speedOnly && (
+            <div className="banner-warning" role="status">
+              <AlertTriangle size={15} />
+              <span>
+                <strong>Speed only:</strong> This timing verdict checks speed, not correctness — your code currently fails test cases.
+              </span>
+            </div>
+          )}
 
           {unified.signalsDisagree && unified.disagreementReason && (
             <div className="banner-warning" role="status">

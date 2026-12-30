@@ -5,6 +5,8 @@ import {
   EMPTY_OUTPUT_MESSAGE,
   classifyComparisonResult,
   evaluateCaseWithReference,
+  findTimeoutCutoffIndex,
+  runSequentialSuiteWithTimeoutCutoff,
 } from '../testRunner';
 
 function makeResult(overrides: Partial<RunResult>): RunResult {
@@ -128,5 +130,53 @@ describe('validator-gated shrinkFailingInput', () => {
     cappedCalls = capped.runsUsed;
     expect(cappedCalls).toBe(5);
     expect(capped.smallestStdin).toBe('[10, 20, 30, 40, 50, 60]');
+  });
+});
+
+describe('infinite-loop timeout cutoff', () => {
+  it('stops after 2 timeouts and marks remaining sequential tests as skipped', async () => {
+    let studentCalls = 0;
+    let refCalls = 0;
+    const items = Array.from({ length: 8 }, (_, idx) => ({
+      id: `t-${idx + 1}`,
+      label: `Test ${idx + 1}`,
+      stdin: `${idx + 1}`,
+      needsRef: true,
+    }));
+
+    const outcome = await runSequentialSuiteWithTimeoutCutoff({
+      items,
+      limitMs: 1000,
+      maxTimeouts: 2,
+      runStudent: async (stdin) => {
+        studentCalls++;
+        if (stdin === '1') {
+          return makeResult({ stdout: '1\n', durationMs: 5 });
+        }
+        return makeResult({ timedOut: true, error: 'Timed out', durationMs: 1000 });
+      },
+      runRef: async () => {
+        refCalls++;
+        return makeResult({ stdout: '1\n', durationMs: 3 });
+      },
+    });
+
+    expect(studentCalls).toBe(3);
+    expect(refCalls).toBe(1);
+    expect(outcome.stoppedByTimeouts).toBe(true);
+    expect(outcome.timeoutCount).toBe(2);
+    expect(outcome.skippedIndices).toEqual([3, 4, 5, 6, 7]);
+  });
+
+  it('finds batch timeout cutoff index at the 2nd timeout', () => {
+    expect(
+      findTimeoutCutoffIndex([
+        makeResult({ stdout: '1' }),
+        makeResult({ timedOut: true }),
+        makeResult({ stdout: '2' }),
+        makeResult({ timedOut: true }),
+        makeResult({ timedOut: true }),
+      ])
+    ).toBe(3);
   });
 });

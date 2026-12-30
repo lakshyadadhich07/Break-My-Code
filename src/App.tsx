@@ -46,6 +46,8 @@ import {
   EMPTY_OUTPUT_MESSAGE,
   type OutputCheckerFn,
   classifyComparisonResult,
+  findTimeoutCutoffIndex,
+  runSequentialSuiteWithTimeoutCutoff,
 } from './lib/testRunner';
 import {
   type TimingPoint,
@@ -54,6 +56,7 @@ import {
   buildDoublingBenchmarkSizes,
   computeOutputDiff,
   computeUnifiedTleAnalysis,
+  measureAdaptiveDoublingTimings,
 } from './lib/complexity';
 import {
   generateMaxStressCases,
@@ -347,6 +350,7 @@ export function App() {
   const [timingSamples, setTimingSamples] = useState<TimingSample[]>([]);
   const [benchmarkNote, setBenchmarkNote] = useState<string | null>(null);
   const [maxStressResult, setMaxStressResult] = useState<RunResult | null>(null);
+  const [suiteTimedOut, setSuiteTimedOut] = useState<boolean>(false);
   const runAbortRef = useRef<AbortController | null>(null);
 
   const [coachResponses, setCoachResponses] = useState<Partial<Record<CoachMode, CoachResponse>>>({});
@@ -412,6 +416,7 @@ export function App() {
     setTimingSamples([]);
     setBenchmarkNote(null);
     setMaxStressResult(null);
+    setSuiteTimedOut(false);
     setUserResult(null);
     setRefResult(null);
     setCoachResponses({});
@@ -561,6 +566,8 @@ export function App() {
     let plan: TestPlan;
     if (stateToRun.demoTestPlan) {
       plan = stateToRun.demoTestPlan;
+    } else if (activePlan && activePlan.supported) {
+      plan = activePlan;
     } else {
       setIsPlanning(true);
       setProgressText('Planning generator, validator, and reference from your rules…');
@@ -966,14 +973,16 @@ export function App() {
       const useBatchMode = studentNeedsJudge0 || refNeedsJudge0;
       const limitMs = Math.max(250, Math.round(stateToRun.timeLimitSec * 1000));
 
-      let allStudentResults: RunResult[] = [];
-      let genRefResults: RunResult[] = [];
+      let allStudentResults: Array<RunResult | null> = [];
+      let genRefResults: Array<RunResult | null> = [];
+      let stoppedByTimeouts = false;
+      const skippedTileIndices = new Set<number>();
 
       if (useBatchMode) {
         setProgressText(`Running all ${allStudentStdins.length} tests in batch…`);
         setTestTiles((prev) => prev.map((t) => ({ ...t, status: 'running' })));
         const reserveForRef = refNeedsJudge0 ? genStdins.length : 0;
-        allStudentResults = await runBatchProgram(
+        const batchStudent = await runBatchProgram(
           prepared.studentLang,
           prepared.studentExecCode,
           allStudentStdins,
@@ -986,48 +995,98 @@ export function App() {
           setProgressText('Stopped.');
           return;
         }
-        if (genStdins.length > 0) {
-          genRefResults = await runBatchProgram(
-            prepared.refLang,
-            finalRefCode,
-            genStdins,
-            stateToRun.timeLimitSec,
-            signal,
-            { reserveRuns: SHRINK_RESERVE_RUNS }
-          );
-          refreshQuota();
-          if (signal.aborted) {
-            setProgressText('Stopped.');
-            return;
+
+        const cutoffIdx = findTimeoutCutoffIndex(batchStudent, 2);
+        if (cutoffIdx !== null) {
+          stoppedByTimeouts = true;
+          for (let i = 0; i < batchStudent.length; i++) {
+            if (i > cutoffIdx) {
+              skippedTileIndices.add(i);
+            } else {
+              allStudentResults[i] = batchStudent[i];
+            }
+          }
+          // Only run reference on executed generated tests up to cutoffIdx that did not time out
+          const neededGenStdins: string[] = [];
+          const neededGenIndices: number[] = [];
+          for (let j = 0; j < genStdins.length; j++) {
+            const tileIdx = keptExamples.length + j;
+            if (tileIdx > cutoffIdx) continue;
+            if (allStudentResults[tileIdx]?.timedOut) {
+              genRefResults[j] = {
+                stdout: '(Not run — student solution timed out)',
+                stderr: '',
+                error: null,
+                timedOut: false,
+                durationMs: 0,
+              };
+            } else {
+              neededGenStdins.push(genStdins[j]);
+              neededGenIndices.push(j);
+            }
+          }
+          if (neededGenStdins.length > 0) {
+            const refOut = await runBatchProgram(
+              prepared.refLang,
+              finalRefCode,
+              neededGenStdins,
+              stateToRun.timeLimitSec,
+              signal,
+              { reserveRuns: SHRINK_RESERVE_RUNS }
+            );
+            refreshQuota();
+            neededGenIndices.forEach((origIdx, pos) => {
+              genRefResults[origIdx] = refOut[pos];
+            });
+          }
+        } else {
+          allStudentResults = batchStudent;
+          if (genStdins.length > 0) {
+            genRefResults = await runBatchProgram(
+              prepared.refLang,
+              finalRefCode,
+              genStdins,
+              stateToRun.timeLimitSec,
+              signal,
+              { reserveRuns: SHRINK_RESERVE_RUNS }
+            );
+            refreshQuota();
+            if (signal.aborted) {
+              setProgressText('Stopped.');
+              return;
+            }
           }
         }
       } else {
-        for (let idx = 0; idx < allStudentStdins.length; idx++) {
-          if (signal.aborted) break;
-          setProgressText(
-            `Testing ${idx + 1} of ${allStudentStdins.length} (${initialTiles[idx].label})`
-          );
-          setTestTiles((prev) =>
-            prev.map((t, k) => (k === idx ? { ...t, status: 'running' } : t))
-          );
-          const uRes = await pyodideRunner.run(
-            prepared.studentExecCode,
-            allStudentStdins[idx],
-            limitMs,
-            signal
-          );
-          if (signal.aborted || uRes.cancelled) break;
-          allStudentResults.push(uRes);
-          if (idx >= keptExamples.length) {
-            const rRes = await pyodideRunner.run(
-              finalRefCode,
-              allStudentStdins[idx],
-              limitMs,
-              signal
+        const seqOutcome = await runSequentialSuiteWithTimeoutCutoff({
+          items: initialTiles.map((t, idx) => ({
+            id: t.id,
+            label: t.label,
+            stdin: t.stdin,
+            needsRef: idx >= keptExamples.length,
+          })),
+          limitMs,
+          maxTimeouts: 2,
+          signal,
+          runStudent: (stdin, lim, sig) =>
+            pyodideRunner.run(prepared.studentExecCode, stdin, lim, sig),
+          runRef: (stdin, lim, sig) => pyodideRunner.run(finalRefCode, stdin, lim, sig),
+          onProgress: (idx, item) => {
+            setProgressText(`Testing ${idx + 1} of ${initialTiles.length} (${item.label})`);
+            setTestTiles((prev) =>
+              prev.map((t, k) => (k === idx ? { ...t, status: 'running' } : t))
             );
-            if (signal.aborted || rRes.cancelled) break;
-            genRefResults.push(rRes);
-          }
+          },
+        });
+        if (seqOutcome.cancelled || signal.aborted) {
+          setProgressText('Stopped.');
+          return;
+        }
+        allStudentResults = seqOutcome.studentResults;
+        genRefResults = seqOutcome.refResults.slice(keptExamples.length);
+        stoppedByTimeouts = seqOutcome.stoppedByTimeouts;
+        for (const idx of seqOutcome.skippedIndices) {
+          skippedTileIndices.add(idx);
         }
       }
 
@@ -1036,13 +1095,25 @@ export function App() {
         return;
       }
 
-      // 5. Evaluate EVERY example FIRST ("fails Example N", never reports pass if an example fails)
-      const exStudentResults = allStudentResults.slice(0, keptExamples.length);
-      const genStudentResults = allStudentResults.slice(keptExamples.length);
+      if (stoppedByTimeouts) {
+        setSuiteTimedOut(true);
+      }
+
+      // 5. Evaluate executed examples FIRST ("fails Example N", never reports pass if an example fails)
+      const executedExamples: Array<{ input: string; expectedOutput: string }> = [];
+      const executedExResults: RunResult[] = [];
+      const executedExIndices: number[] = [];
+
+      for (let i = 0; i < keptExamples.length; i++) {
+        if (skippedTileIndices.has(i) || !allStudentResults[i]) continue;
+        executedExamples.push(keptExamples[i]);
+        executedExResults.push(allStudentResults[i]!);
+        executedExIndices.push(i);
+      }
 
       const exampleEvals = await evaluateStudentExamples(
-        keptExamples,
-        exStudentResults,
+        executedExamples,
+        executedExResults,
         stateToRun.studentStyle,
         stateToRun.methodSignature,
         checkerFn,
@@ -1055,7 +1126,13 @@ export function App() {
 
       let passedCount = 0;
       let failedCount = 0;
-      let skippedCount = 0;
+      let skippedCount = skippedTileIndices.size;
+      if (skippedTileIndices.size > 0) {
+        setTestTiles((prev) =>
+          prev.map((t, k) => (skippedTileIndices.has(k) ? { ...t, status: 'skipped' } : t))
+        );
+      }
+
       let ordinaryPassedCount = 0;
       let failedOnOrdinaryInput = false;
 
@@ -1068,9 +1145,9 @@ export function App() {
       let firstExampleFailure: (typeof exampleEvals)[number] | null = null;
       let firstEmptyOutput: { stdin: string; message: string; exampleNum?: number } | null = null;
 
-      for (let i = 0; i < exampleEvals.length; i++) {
-        const ev = exampleEvals[i];
-        const tileIdx = i;
+      for (let idx = 0; idx < exampleEvals.length; idx++) {
+        const ev = exampleEvals[idx];
+        const tileIdx = executedExIndices[idx];
         if (ev.kind === 'pass') {
           passedCount++;
           ordinaryPassedCount++;
@@ -1145,10 +1222,12 @@ export function App() {
         cmp: ReturnType<typeof classifyComparisonResult>;
       }> = [];
 
+      const genStudentResults = allStudentResults.slice(keptExamples.length);
       for (let j = 0; j < generatedCases.length; j++) {
         if (signal.aborted) break;
         const tc = generatedCases[j];
         const tileIdx = keptExamples.length + j;
+        if (skippedTileIndices.has(tileIdx)) continue;
         const uRes = genStudentResults[j];
         const rRes = genRefResults[j];
         if (!uRes || !rRes || uRes.cancelled || rRes.cancelled) continue;
@@ -1255,7 +1334,12 @@ export function App() {
       let measuredMaxResult: RunResult | null = null;
       let maxStressFailedAutopsy: AutopsyState | null = null;
 
-      if (stressCase && !signal.aborted) {
+      if (stoppedByTimeouts) {
+        if (stressCase) {
+          stressSkippedReason =
+            'Max-size stress test was skipped because 2 small tests timed out.';
+        }
+      } else if (stressCase && !signal.aborted) {
         const canRunStressOnJudge0 =
           !studentNeedsJudge0 || judge0Runner.getQuotaStatus().remaining >= 1;
         if (!canRunStressOnJudge0) {
@@ -1421,7 +1505,8 @@ export function App() {
             : 40;
 
         let shrinkSmallest = tc.stdin;
-        if (shrinkMaxRuns > 0) {
+        // For infinite loops (2+ timeouts), pick the shortest failing input without burning seconds in shrink loops
+        if (shrinkMaxRuns > 0 && !(stoppedByTimeouts && uRes.timedOut)) {
           try {
             const shrinkRes = await shrinkFailingInput(tc.stdin, {
               validate: async (candidateStdin) => {
@@ -1585,58 +1670,61 @@ export function App() {
         setCustomTestInput(firstEmptyOutput.stdin);
       }
 
-      // 9. Measure runtime at doubling sizes (runs for BOTH passing & failing code within budget!)
-      if (!signal.aborted && plan.sizeParam) {
-        const benchSizes = buildDoublingBenchmarkSizes(plan.sizeParam);
-        const benchInputs: Array<{ size: number; stdin: string }> = [];
+      // 9. Measure runtime at adaptive doubling sizes (skipped if infinite loop timed out on small tests)
+      if (stoppedByTimeouts) {
+        setBenchmarkNote(
+          'Runtime scaling benchmark was skipped after 2 small tests timed out.'
+        );
+      } else if (!signal.aborted && plan.sizeParam) {
         setProgressText('Measuring runtime across doubling input sizes…');
 
-        for (const sz of benchSizes) {
-          for (let rep = 0; rep < 2; rep++) {
-            if (signal.aborted) break;
-            const gen = await runGeneratorInWorker(
-              pyodideRunner,
-              plan.generatorCode,
-              700 + sz * 10 + rep,
-              sz,
-              'random',
-              signal
-            );
-            if (signal.aborted || gen.cancelled) break;
-            if (gen.error || gen.inputText === null || gen.inputText.length > 2_400_000) {
-              continue;
-            }
-            const val = await runValidatorInWorker(
-              pyodideRunner,
-              plan.validatorCode,
-              gen.inputText,
-              signal
-            );
-            if (!val.cancelled && !val.error && val.valid) {
-              benchInputs.push({ size: sz, stdin: gen.inputText });
-            }
+        if (prepared.studentLang === 'python') {
+          const adaptive = await measureAdaptiveDoublingTimings({
+            runner: pyodideRunner,
+            plan,
+            executableCode: prepared.studentExecCode,
+            timeLimitSec: stateToRun.timeLimitSec,
+            signal,
+          });
+          if (signal.aborted || adaptive.cancelled) {
+            setProgressText('Stopped.');
+            return;
           }
-        }
-
-        if (!signal.aborted && benchInputs.length > 0) {
-          if (prepared.studentLang === 'python') {
-            const benchTimeout = Math.min(
-              1500,
-              Math.max(500, Math.round(stateToRun.timeLimitSec * 1000))
-            );
-            for (const b of benchInputs) {
+          measuredSamples.push(...adaptive.samples);
+          if (adaptive.stoppedEarlyReason) {
+            setBenchmarkNote(adaptive.stoppedEarlyReason);
+          }
+        } else {
+          const benchSizes = buildDoublingBenchmarkSizes(plan.sizeParam);
+          const benchInputs: Array<{ size: number; stdin: string }> = [];
+          for (const sz of benchSizes) {
+            for (let rep = 0; rep < 2; rep++) {
               if (signal.aborted) break;
-              const r = await pyodideRunner.run(
-                prepared.studentExecCode,
-                b.stdin,
-                benchTimeout,
+              const gen = await runGeneratorInWorker(
+                pyodideRunner,
+                plan.generatorCode,
+                700 + sz * 10 + rep,
+                sz,
+                'random',
                 signal
               );
-              if (signal.aborted || r.cancelled) break;
-              measuredSamples.push({ n: b.size, durationMs: r.durationMs });
-              if (r.timedOut || r.error) break;
+              if (signal.aborted || gen.cancelled) break;
+              if (gen.error || gen.inputText === null || gen.inputText.length > 2_400_000) {
+                continue;
+              }
+              const val = await runValidatorInWorker(
+                pyodideRunner,
+                plan.validatorCode,
+                gen.inputText,
+                signal
+              );
+              if (!val.cancelled && !val.error && val.valid) {
+                benchInputs.push({ size: sz, stdin: gen.inputText });
+              }
             }
-          } else {
+          }
+
+          if (!signal.aborted && benchInputs.length > 0) {
             const remaining = judge0Runner.getQuotaStatus().remaining;
             if (remaining < 2) {
               setBenchmarkNote(
@@ -1685,7 +1773,14 @@ export function App() {
       setTimingSamples(measuredSamples);
       const medianPoints = aggregateMedianTimings(measuredSamples);
       const totalCount = passedCount + failedCount + skippedCount;
+      const exampleFailedNum = firstExampleFailure?.exampleNumber;
 
+      const codeFailedCorrectness = Boolean(
+        exampleFailedNum ||
+          firstGeneratedFailure ||
+          firstEmptyOutput ||
+          (finalAutopsy && !finalAutopsy.maxStressOnly)
+      );
       const preAnalysis = computeUnifiedTleAnalysis({
         points: medianPoints,
         maxN: plan.sizeParam?.max ?? 100000,
@@ -1693,10 +1788,10 @@ export function App() {
         language: prepared.studentLang,
         constraintsText: stateToRun.inputFormatAndConstraints,
         measuredMaxStressResult: measuredMaxResult,
+        suiteTimedOut: stoppedByTimeouts,
+        failsCorrectness: codeFailedCorrectness,
         aiAnalysis: null,
       });
-
-      const exampleFailedNum = firstExampleFailure?.exampleNumber;
       let headline: string;
       let isPass = false;
 
@@ -2596,6 +2691,12 @@ export function App() {
               initialSamples={timingSamples}
               benchmarkNote={benchmarkNote}
               maxStressResult={maxStressResult}
+              suiteTimedOut={suiteTimedOut}
+              failsCorrectness={Boolean(
+                (autopsy && !autopsy.maxStressOnly) ||
+                  emptyOutputNotice ||
+                  (submissionVerdict && submissionVerdict.failedExampleNumber)
+              )}
               aiAnalysis={coachResponses.analysis ?? null}
               aiAnalysisLoading={coachLoading === 'analysis'}
               aiAnalysisError={coachError}
