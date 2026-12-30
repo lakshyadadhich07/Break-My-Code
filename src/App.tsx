@@ -65,6 +65,7 @@ import {
   runCheckerInWorker,
   runGeneratorInWorker,
   runValidatorInWorker,
+  validateLeetCodeDriverInput,
 } from './lib/testPlanner';
 import {
   evaluateStudentExamples,
@@ -835,16 +836,55 @@ export function App() {
       }
 
       // 3. Build unified suite: question examples FIRST, then generated edge & random cases
+      const strictLeetCodeSig =
+        stateToRun.studentStyle === 'leetcode' &&
+        (stateToRun.mode === 'full_question' || stateToRun.correctStyle === 'leetcode') &&
+        stateToRun.methodSignature
+          ? stateToRun.methodSignature
+          : null;
+      const allowEmptyStringResult =
+        stateToRun.studentStyle === 'leetcode' &&
+        stateToRun.methodSignature?.returnType === 'str';
+
       setProgressText('Generating and validating test inputs…');
       const suiteResult = await generateValidatedSuite(
         pyodideRunner,
         plan,
         101,
         6,
-        signal
+        signal,
+        strictLeetCodeSig
       );
       if (signal.aborted || suiteResult.cancelled) {
         setProgressText('Stopped.');
+        return;
+      }
+      if (suiteResult.formatMismatchCount > 0 && suiteResult.cases.length === 0) {
+        const msg =
+          suiteResult.error ||
+          'Test generation problem: generated inputs did not match the LeetCode driver JSON format. Your code was not blamed.';
+        setRunnerNotice(msg);
+        setReferenceProblem({
+          message: msg,
+          stdin: '(test generation)',
+          refResult: {
+            stdout: '',
+            stderr: msg,
+            error: msg,
+            timedOut: false,
+            durationMs: 0,
+          },
+        });
+        setSubmissionVerdict({
+          headline: `${msg} Your code was not blamed.`,
+          isPass: false,
+          passedCount: 0,
+          failedCount: 0,
+          skippedCount: 0,
+          totalCount: 0,
+        });
+        setProgressText('Stopped: test generation problem.');
+        setStep('understand');
         return;
       }
       if (convertedExamples.length === 0 && (suiteResult.error || suiteResult.cases.length === 0)) {
@@ -867,7 +907,14 @@ export function App() {
       // Generate max-size stress case for BOTH correct_code and full_question modes
       let stressSkippedReason: string | null = null;
       let stressCase: { id: string; label: string; stdin: string } | null = null;
-      const stressRes = await generateMaxStressCases(pyodideRunner, plan, 501, 1, signal);
+      const stressRes = await generateMaxStressCases(
+        pyodideRunner,
+        plan,
+        501,
+        1,
+        signal,
+        strictLeetCodeSig
+      );
       if (signal.aborted || stressRes.cancelled) {
         setProgressText('Stopped.');
         return;
@@ -1234,7 +1281,9 @@ export function App() {
         const rRes = genRefResults[j];
         if (!uRes || !rRes || uRes.cancelled || rRes.cancelled) continue;
 
-        let cmp = classifyComparisonResult(uRes, rRes);
+        let cmp = classifyComparisonResult(uRes, rRes, {
+          allowEmptyStringResult,
+        });
         if (
           checkerFn &&
           (cmp.kind === 'student_fail' || cmp.kind === 'pass') &&
@@ -1512,6 +1561,12 @@ export function App() {
           try {
             const shrinkRes = await shrinkFailingInput(tc.stdin, {
               validate: async (candidateStdin) => {
+                if (
+                  strictLeetCodeSig &&
+                  !validateLeetCodeDriverInput(candidateStdin, strictLeetCodeSig).valid
+                ) {
+                  return false;
+                }
                 const val = await runValidatorInWorker(
                   pyodideRunner,
                   plan.validatorCode,
@@ -1541,7 +1596,9 @@ export function App() {
                 refreshQuota();
                 if (signal.aborted || rCandidate.cancelled) return false;
 
-                let candCmp = classifyComparisonResult(uCandidate, rCandidate);
+                let candCmp = classifyComparisonResult(uCandidate, rCandidate, {
+                  allowEmptyStringResult,
+                });
                 if (
                   checkerFn &&
                   (candCmp.kind === 'student_fail' || candCmp.kind === 'pass') &&
@@ -1687,6 +1744,7 @@ export function App() {
             executableCode: prepared.studentExecCode,
             timeLimitSec: stateToRun.timeLimitSec,
             signal,
+            strictLeetCodeSignature: strictLeetCodeSig,
           });
           if (signal.aborted || adaptive.cancelled) {
             setProgressText('Stopped.');
@@ -1712,6 +1770,12 @@ export function App() {
               );
               if (signal.aborted || gen.cancelled) break;
               if (gen.error || gen.inputText === null || gen.inputText.length > 2_400_000) {
+                continue;
+              }
+              if (
+                strictLeetCodeSig &&
+                !validateLeetCodeDriverInput(gen.inputText, strictLeetCodeSig).valid
+              ) {
                 continue;
               }
               const val = await runValidatorInWorker(

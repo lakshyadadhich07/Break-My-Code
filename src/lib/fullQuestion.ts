@@ -9,6 +9,7 @@ import {
   type PythonExecRunner,
   runCheckerInWorker,
   runValidatorInWorker,
+  validateLeetCodeDriverInput,
 } from './testPlanner.ts';
 import {
   type OutputCheckerFn,
@@ -206,6 +207,21 @@ export function convertExampleOutputForDriver(
   }
 }
 
+/**
+ * Normalize already-executed driver stdout for comparison against expected example outputs.
+ * Unlike example text (`"a"`, `""`), driver stdout for `str` returns is raw text followed
+ * by a trailing newline and must not be re-parsed as JSON (so `"123"` or `""` stay intact).
+ */
+export function normalizeDriverOutputForComparison(
+  rawStdout: string,
+  sig: MethodSignature | null
+): string {
+  if (sig?.returnType === 'str') {
+    return rawStdout.replace(/\r\n/g, '\n').replace(/\n+$/, '');
+  }
+  return convertExampleOutputForDriver(rawStdout, sig);
+}
+
 export function resolveBruteForceCode(
   bruteForceCode: string,
   studentStyle: CodeStyle,
@@ -306,8 +322,10 @@ export async function evaluateStudentExamples(
     const exampleNumber = i + 1;
     const ex = examples[i];
     const uRes = studentResults[i];
+    const allowEmptyStr = driverSig?.returnType === 'str';
     const rRes: RunResult = {
-      stdout: ex.expectedOutput,
+      stdout:
+        allowEmptyStr && ex.expectedOutput === '' ? '\n' : ex.expectedOutput,
       stderr: '',
       error: null,
       timedOut: false,
@@ -336,13 +354,18 @@ export async function evaluateStudentExamples(
       continue;
     }
 
-    const actualNorm = convertExampleOutputForDriver(uRes.stdout, driverSig);
+    const actualNorm = normalizeDriverOutputForComparison(uRes.stdout, driverSig);
     const normalizedStudentRes: RunResult = {
       ...uRes,
-      stdout: actualNorm,
+      stdout:
+        allowEmptyStr && actualNorm === '' && uRes.stdout.includes('\n')
+          ? '\n'
+          : actualNorm,
     };
 
-    let cmp = classifyComparisonResult(normalizedStudentRes, rRes);
+    let cmp = classifyComparisonResult(normalizedStudentRes, rRes, {
+      allowEmptyStringResult: allowEmptyStr,
+    });
     if (
       checkerFn &&
       (cmp.kind === 'student_fail' || cmp.kind === 'pass') &&
@@ -480,6 +503,17 @@ export async function verifyPlanExamples(
     }
 
     const ex = convertedExamples[i];
+    if (driverSig) {
+      const formatCheck = validateLeetCodeDriverInput(ex.input, driverSig);
+      if (!formatCheck.valid) {
+        return {
+          ok: false,
+          details: `Example #${i + 1} could not be formatted for the LeetCode driver: ${formatCheck.reason}`,
+          convertedExamples,
+        };
+      }
+    }
+
     const val = await runValidatorInWorker(
       runner,
       plan.validatorCode,
@@ -509,7 +543,7 @@ export async function verifyPlanExamples(
       };
     }
 
-    const actualNorm = convertExampleOutputForDriver(bfRes.stdout, driverSig);
+    const actualNorm = normalizeDriverOutputForComparison(bfRes.stdout, driverSig);
     if (plan.checkerCode) {
       const checked = await runCheckerInWorker(
         runner,

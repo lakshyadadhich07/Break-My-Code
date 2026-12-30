@@ -1,3 +1,5 @@
+import { parseApiJsonResponse } from './apiResponse.ts';
+
 export type CoachMode =
   | 'hint1'
   | 'hint2'
@@ -76,12 +78,14 @@ export async function requestCoach(
     signal,
   });
 
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!res.ok) {
-    throw new Error(
-      (typeof data.error === 'string' && data.error) || `Coach request failed (${res.status})`
-    );
+  const parsed = await parseApiJsonResponse<Record<string, unknown>>(
+    res,
+    'AI coach analysis'
+  );
+  if (!parsed.ok || !parsed.data) {
+    throw new Error(parsed.errorMessage || `Coach request failed (${res.status})`);
   }
+  const data = parsed.data;
   return {
     mode: typeof data.mode === 'string' ? data.mode : payload.mode,
     message: typeof data.message === 'string' ? data.message : '',

@@ -11,9 +11,9 @@ function runJavaProgram(code: string, stdin: string): string {
   try {
     const file = path.join(dir, 'Main.java');
     fs.writeFileSync(file, code, 'utf8');
-    const comp = spawnSync('javac', [file], { encoding: 'utf8', timeout: 15_000 });
+    const comp = spawnSync('javac', [file], { encoding: 'utf8', timeout: 30_000 });
     if (comp.status !== 0) {
-      throw new Error(`javac failed: ${comp.stderr || comp.stdout}`);
+      throw new Error(`javac failed: ${comp.stderr || comp.stdout || comp.error?.message || ''}`);
     }
     const run = spawnSync('java', ['-cp', dir, 'Main'], {
       input: stdin,

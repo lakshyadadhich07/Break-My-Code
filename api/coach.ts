@@ -2,6 +2,10 @@
 // Keeps credentials on the server only and enforces per-IP rate and payload limits.
 
 import {
+  parseJsonFromResponseText,
+  readUpstreamJson,
+} from '../src/lib/apiResponse.js';
+import {
   type ApiReqLike,
   type ApiResLike,
   createRateLimiter,
@@ -138,14 +142,16 @@ export default async function handler(req: ApiReqLike, res: ApiResLike) {
 
     if (!apiRes.ok) {
       const errText = await apiRes.text();
-      return res.status(502).json({ error: `AI provider error: ${errText}` });
+      return res.status(502).json({
+        error: `AI coach analysis failed (AI provider HTTP ${apiRes.status}): ${errText.slice(0, 240)}`,
+      });
     }
 
-    const data = (await apiRes.json()) as {
+    const data = await readUpstreamJson<{
       candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-    const parsed = JSON.parse(rawText);
+    }>(apiRes, 'AI coach analysis (AI provider response)');
+    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    const parsed = parseJsonFromResponseText(rawText, 'AI coach analysis');
     return res.status(200).json(parsed);
   } catch (err) {
     return res.status(500).json({

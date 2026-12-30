@@ -176,4 +176,34 @@ public class Main {
     expect(idxMainFn).toBeLessThan(idxNestedPair);
     expect(reordered).toContain('static final int OFFSET = 10;');
   });
+
+  it('normalizes JS number[][] JSDoc types and uses bits/stdc++.h in C++ LeetCode driver', () => {
+    const jsGrid = `/**
+ * @param {number[][]} matrix
+ * @return {number[][]}
+ */
+var transpose = function(matrix) {
+    return matrix;
+};`;
+    const jsSig = extractMethodSignature(jsGrid, 'javascript')!;
+    expect(jsSig.params[0].type).toBe('list[list[int]]');
+    expect(jsSig.returnType).toBe('list[list[int]]');
+    expect(jsSig.unsupportedTypes).toEqual([]);
+    expect(buildLeetCodeDriver(jsGrid, 'javascript', jsSig).supported).toBe(true);
+
+    const cppStl = `class Solution {
+public:
+    string kthDistinct(vector<string>& arr, int k) {
+        unordered_map<string, int> m;
+        for (auto& s : arr) m[s]++;
+        for (auto& s : arr) if (m[s] == 1 && --k == 0) return s;
+        return "";
+    }
+};`;
+    const cppSig = extractMethodSignature(cppStl, 'cpp')!;
+    const cppBuilt = buildLeetCodeDriver(cppStl, 'cpp', cppSig);
+    expect(cppBuilt.supported).toBe(true);
+    expect(cppBuilt.wrappedCode).toContain('#include <bits/stdc++.h>');
+    expect(cppBuilt.wrappedCode).toContain('using namespace std;');
+  });
 });

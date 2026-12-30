@@ -1,3 +1,4 @@
+import { parseApiJsonResponse } from './apiResponse.ts';
 import type { RunResult } from './pyodideRunner.ts';
 import type { SupportedLanguage } from './types.ts';
 
@@ -177,17 +178,19 @@ export class Judge0SessionRunner {
         signal,
       });
 
-      const data = (await res.json().catch(() => ({}))) as {
+      const parsed = await parseApiJsonResponse<{
         error?: string;
         quotaExhausted?: boolean;
         serviceUnavailable?: boolean;
         results?: Judge0ApiCaseResult[];
-      };
+      }>(res, 'Code execution');
+      const data = parsed.data ?? {};
 
       if (res.ok) {
-        if (!Array.isArray(data.results)) {
+        if (!parsed.ok || !Array.isArray(data.results)) {
           throw new Judge0ServiceError(
-            'The execution service returned an unexpected response. Your code was not judged.'
+            parsed.errorMessage ||
+              'Code execution returned a non-JSON or unexpected response. Your code was not judged.'
           );
         }
         return { results: data.results };
@@ -201,19 +204,19 @@ export class Judge0SessionRunner {
       if (res.status === 429 || data.quotaExhausted) {
         this.apiQuotaExhausted = true;
         throw new Judge0QuotaError(
-          data.error ||
+          parsed.errorMessage ||
             'The execution service quota is used up. Wait briefly and try again.'
         );
       }
 
-      if (res.status >= 500 || data.serviceUnavailable) {
+      if (res.status >= 500 || data.serviceUnavailable || !parsed.data) {
         throw new Judge0ServiceError(
-          data.error ||
+          parsed.errorMessage ||
             'The code execution service is temporarily unavailable. Your code was not judged — please try again.'
         );
       }
 
-      throw new Error(data.error || `Server execution request error (${res.status}).`);
+      throw new Error(parsed.errorMessage || `Code execution request error (${res.status}).`);
     }
 
     throw new Judge0ServiceError(

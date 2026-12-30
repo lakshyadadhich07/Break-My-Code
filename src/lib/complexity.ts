@@ -1,8 +1,10 @@
 import type { CoachResponse, ConfidenceLevel, TleRisk } from './aiCoach.ts';
+import type { MethodSignature } from './codeStyle.ts';
 import {
   type PythonExecRunner,
   runGeneratorInWorker,
   runValidatorInWorker,
+  validateLeetCodeDriverInput,
 } from './testPlanner.ts';
 import type { RunResult, SizeParamSpec, SupportedLanguage, TestPlan } from './types.ts';
 
@@ -144,6 +146,7 @@ export async function measureAdaptiveDoublingTimings(params: {
   signal?: AbortSignal;
   totalBudgetMs?: number;
   targetSignalMs?: number;
+  strictLeetCodeSignature?: MethodSignature | null;
   onSample?: (samples: TimingSample[]) => void;
 }): Promise<{
   samples: TimingSample[];
@@ -159,6 +162,7 @@ export async function measureAdaptiveDoublingTimings(params: {
     signal,
     totalBudgetMs = 2400,
     targetSignalMs = 120,
+    strictLeetCodeSignature = null,
     onSample,
   } = params;
 
@@ -192,6 +196,12 @@ export async function measureAdaptiveDoublingTimings(params: {
         return { samples, stoppedEarlyReason: 'Cancelled', timedOut: false, cancelled: true };
       }
       if (gen.error || gen.inputText === null || gen.inputText.length > 2_400_000) {
+        continue;
+      }
+      if (
+        strictLeetCodeSignature &&
+        !validateLeetCodeDriverInput(gen.inputText, strictLeetCodeSignature).valid
+      ) {
         continue;
       }
       const val = await runValidatorInWorker(

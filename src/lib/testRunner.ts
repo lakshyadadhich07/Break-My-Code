@@ -45,11 +45,13 @@ function cancelledResult(): RunResult {
 /**
  * Compare student and working-solution execution results.
  * - Never blames a broken reference solution on the student.
- * - Never marks a test as passed when both outputs are empty.
+ * - Never marks a test as passed when both outputs are empty (unless an empty
+ *   string return `""` is explicitly valid and printed as a newline).
  */
 export function classifyComparisonResult(
   uRes: RunResult,
-  rRes: RunResult
+  rRes: RunResult,
+  options?: { allowEmptyStringResult?: boolean }
 ): CaseComparisonResult {
   if (uRes.cancelled || rRes.cancelled) {
     return {
@@ -92,6 +94,18 @@ export function classifyComparisonResult(
   const refOut = rRes.stdout.trim();
 
   if (studentOut === '' && refOut === '') {
+    if (
+      options?.allowEmptyStringResult &&
+      uRes.stdout.includes('\n') &&
+      rRes.stdout.includes('\n')
+    ) {
+      return {
+        kind: 'pass',
+        uRes,
+        rRes,
+        message: null,
+      };
+    }
     return {
       kind: 'empty_output',
       uRes,
@@ -144,24 +158,25 @@ export async function evaluateCaseWithReference(
   stdin: string,
   timeoutMs: number,
   signal?: AbortSignal,
-  checker?: OutputCheckerFn
+  checker?: OutputCheckerFn,
+  compareOptions?: { allowEmptyStringResult?: boolean }
 ): Promise<CaseComparisonResult> {
   if (signal?.aborted) {
     const c = cancelledResult();
-    return classifyComparisonResult(c, c);
+    return classifyComparisonResult(c, c, compareOptions);
   }
 
   const uRes = await runFn(userCode, stdin, timeoutMs, signal);
   if (signal?.aborted || uRes.cancelled) {
-    return classifyComparisonResult(uRes, cancelledResult());
+    return classifyComparisonResult(uRes, cancelledResult(), compareOptions);
   }
 
   const rRes = await runFn(refCode, stdin, timeoutMs, signal);
   if (signal?.aborted || rRes.cancelled) {
-    return classifyComparisonResult(uRes, rRes);
+    return classifyComparisonResult(uRes, rRes, compareOptions);
   }
 
-  const base = classifyComparisonResult(uRes, rRes);
+  const base = classifyComparisonResult(uRes, rRes, compareOptions);
   if (
     checker &&
     (base.kind === 'student_fail' || base.kind === 'pass') &&
@@ -172,7 +187,7 @@ export async function evaluateCaseWithReference(
   ) {
     const checked = await checker(stdin, uRes.stdout, rRes.stdout, signal);
     if (signal?.aborted || checked.cancelled) {
-      return classifyComparisonResult(uRes, cancelledResult());
+      return classifyComparisonResult(uRes, cancelledResult(), compareOptions);
     }
     if (!checked.error) {
       if (checked.ok) {

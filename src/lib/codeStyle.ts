@@ -59,7 +59,10 @@ export function normalizeTypeName(rawType: string): string {
     lower === 'vector<long long>' ||
     lower === 'int[]' ||
     lower === 'list<integer>' ||
-    lower === 'number[]'
+    lower === 'number[]' ||
+    lower === 'array<number>' ||
+    lower === 'array<int>' ||
+    lower === 'array<integer>'
   ) {
     return 'list[int]';
   }
@@ -75,7 +78,8 @@ export function normalizeTypeName(rawType: string): string {
     lower === 'list[bool]' ||
     lower === 'vector<bool>' ||
     lower === 'boolean[]' ||
-    lower === 'boolean[]'
+    lower === 'bool[]' ||
+    lower === 'array<boolean>'
   ) {
     return 'list[bool]';
   }
@@ -83,15 +87,21 @@ export function normalizeTypeName(rawType: string): string {
     lower === 'list[str]' ||
     lower === 'vector<string>' ||
     lower === 'string[]' ||
-    lower === 'list<string>'
+    lower === 'list<string>' ||
+    lower === 'array<string>'
   ) {
     return 'list[str]';
   }
   if (
     lower === 'list[list[int]]' ||
     lower === 'vector<vector<int>>' ||
+    lower === 'vector<vector<long long>>' ||
     lower === 'int[][]' ||
-    lower === 'list<list<integer>>'
+    lower === 'number[][]' ||
+    lower === 'list<list<integer>>' ||
+    lower === 'array<number[]>' ||
+    lower === 'array<array<number>>' ||
+    lower === 'array<int[]>'
   ) {
     return 'list[list[int]]';
   }
@@ -99,7 +109,9 @@ export function normalizeTypeName(rawType: string): string {
     lower === 'list[list[str]]' ||
     lower === 'vector<vector<string>>' ||
     lower === 'string[][]' ||
-    lower === 'list<list<string>>'
+    lower === 'list<list<string>>' ||
+    lower === 'array<string[]>' ||
+    lower === 'array<array<string>>'
   ) {
     return 'list[list[str]]';
   }
@@ -316,7 +328,7 @@ function parseJsMethodSignature(
 
   // Extract JSDoc @param / @return annotations if present
   const paramTypeMap = new Map<string, string>();
-  const paramTagRe = /@param\s*\{([^}]+)\}\s*(\w+)/g;
+  const paramTagRe = /@param\s*\{([^}]+)\}\s*\[?(\w+)\]?/g;
   for (const m of code.matchAll(paramTagRe)) {
     paramTypeMap.set(m[2], normalizeTypeName(m[1]));
   }

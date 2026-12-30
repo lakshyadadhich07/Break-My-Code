@@ -1,3 +1,4 @@
+import { parseApiJsonResponse } from './apiResponse.ts';
 import type { CodeStyle, MethodSignature } from './codeStyle.ts';
 import type {
   QuestionExample,
@@ -144,13 +145,96 @@ export async function requestTestPlan(
     signal,
   });
 
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(
-      (data as { error?: string }).error || `Test planning failed (${res.status}).`
-    );
+  const parsed = await parseApiJsonResponse(res, 'Test planning');
+  if (!parsed.ok) {
+    throw new Error(parsed.errorMessage || `Test planning failed (${res.status}).`);
   }
-  return validateTestPlan(data);
+  return validateTestPlan(parsed.data);
+}
+
+function isJsonValueMatchingCanonicalType(val: unknown, canonicalType: string): boolean {
+  switch (canonicalType) {
+    case 'int':
+      return typeof val === 'number' && Number.isInteger(val);
+    case 'float':
+      return typeof val === 'number' && Number.isFinite(val);
+    case 'bool':
+      return typeof val === 'boolean';
+    case 'str':
+      return typeof val === 'string';
+    case 'list[int]':
+    case 'ListNode':
+      return Array.isArray(val) && val.every((x) => typeof x === 'number' && Number.isInteger(x));
+    case 'list[float]':
+      return Array.isArray(val) && val.every((x) => typeof x === 'number' && Number.isFinite(x));
+    case 'list[bool]':
+      return Array.isArray(val) && val.every((x) => typeof x === 'boolean');
+    case 'list[str]':
+      return Array.isArray(val) && val.every((x) => typeof x === 'string');
+    case 'list[list[int]]':
+      return (
+        Array.isArray(val) &&
+        val.every(
+          (row) =>
+            Array.isArray(row) && row.every((x) => typeof x === 'number' && Number.isInteger(x))
+        )
+      );
+    case 'list[list[str]]':
+      return (
+        Array.isArray(val) &&
+        val.every((row) => Array.isArray(row) && row.every((x) => typeof x === 'string'))
+      );
+    case 'TreeNode':
+      return (
+        Array.isArray(val) &&
+        val.every((x) => x === null || (typeof x === 'number' && Number.isInteger(x)))
+      );
+    default:
+      return true;
+  }
+}
+
+/**
+ * Verify that an input string strictly conforms to the one-JSON-argument-per-line
+ * format expected by the LeetCode drivers. Mismatches must be reported as a
+ * test generation problem, never blamed on the student.
+ */
+export function validateLeetCodeDriverInput(
+  inputText: string,
+  signature: MethodSignature
+): { valid: boolean; reason: string } {
+  const lines = inputText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l !== '');
+
+  if (lines.length !== signature.params.length) {
+    return {
+      valid: false,
+      reason: `Expected ${signature.params.length} JSON argument line(s) for ${signature.methodName}(${signature.params.map((p) => `${p.name}: ${p.type}`).join(', ')}), got ${lines.length}.`,
+    };
+  }
+
+  for (let i = 0; i < signature.params.length; i++) {
+    const param = signature.params[i];
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(lines[i]);
+    } catch {
+      return {
+        valid: false,
+        reason: `Parameter #${i + 1} (${param.name}: ${param.type}) is not valid JSON (${lines[i].slice(0, 60)}).`,
+      };
+    }
+    if (!isJsonValueMatchingCanonicalType(parsed, param.type)) {
+      return {
+        valid: false,
+        reason: `Parameter #${i + 1} (${param.name}) JSON value does not match expected type ${param.type}.`,
+      };
+    }
+  }
+
+  return { valid: true, reason: 'ok' };
 }
 
 export interface PythonExecRunner {
@@ -291,10 +375,12 @@ export async function generateValidatedSuite(
   plan: TestPlan,
   baseSeed = 101,
   randomCount = 6,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  strictLeetCodeSignature?: MethodSignature | null
 ): Promise<{
   cases: GeneratedTestCase[];
   rejectedCount: number;
+  formatMismatchCount: number;
   error: string | null;
   cancelled?: boolean;
 }> {
@@ -302,6 +388,7 @@ export async function generateValidatedSuite(
     return {
       cases: [],
       rejectedCount: 0,
+      formatMismatchCount: 0,
       error:
         plan.unsupportedReason ||
         'No valid generator and validator exist for this problem.',
@@ -352,10 +439,12 @@ export async function generateValidatedSuite(
 
   const cases: GeneratedTestCase[] = [];
   let rejectedCount = 0;
+  let formatMismatchCount = 0;
+  let lastFormatMismatchReason = '';
 
   for (let idx = 0; idx < requests.length; idx++) {
     if (signal?.aborted) {
-      return { cases, rejectedCount, error: 'Cancelled', cancelled: true };
+      return { cases, rejectedCount, formatMismatchCount, error: 'Cancelled', cancelled: true };
     }
     const req = requests[idx];
     const gen = await runGeneratorInWorker(
@@ -367,14 +456,27 @@ export async function generateValidatedSuite(
       signal
     );
     if (gen.cancelled) {
-      return { cases, rejectedCount, error: 'Cancelled', cancelled: true };
+      return { cases, rejectedCount, formatMismatchCount, error: 'Cancelled', cancelled: true };
     }
     if (gen.error || gen.inputText === null) {
       return {
         cases: [],
         rejectedCount,
+        formatMismatchCount,
         error: gen.error || 'Generator failed to produce test input.',
       };
+    }
+
+    if (strictLeetCodeSignature) {
+      const driverCheck = validateLeetCodeDriverInput(
+        gen.inputText,
+        strictLeetCodeSignature
+      );
+      if (!driverCheck.valid) {
+        formatMismatchCount++;
+        lastFormatMismatchReason = driverCheck.reason;
+        continue;
+      }
     }
 
     const val = await runValidatorInWorker(
@@ -384,12 +486,13 @@ export async function generateValidatedSuite(
       signal
     );
     if (val.cancelled) {
-      return { cases, rejectedCount, error: 'Cancelled', cancelled: true };
+      return { cases, rejectedCount, formatMismatchCount, error: 'Cancelled', cancelled: true };
     }
     if (val.error) {
       return {
         cases: [],
         rejectedCount,
+        formatMismatchCount,
         error: val.error,
       };
     }
@@ -408,15 +511,25 @@ export async function generateValidatedSuite(
     });
   }
 
+  if (formatMismatchCount > 0 && cases.length === 0) {
+    return {
+      cases: [],
+      rejectedCount,
+      formatMismatchCount,
+      error: `Test generation problem: generated inputs did not match the LeetCode driver JSON format (${lastFormatMismatchReason}).`,
+    };
+  }
+
   if (cases.length === 0) {
     return {
       cases: [],
       rejectedCount,
+      formatMismatchCount,
       error: `All generated test inputs were rejected by the input validator (${rejectedCount} rejected). Review the input format and constraints or clarify ambiguities.`,
     };
   }
 
-  return { cases, rejectedCount, error: null };
+  return { cases, rejectedCount, formatMismatchCount, error: null };
 }
 
 /**
@@ -428,7 +541,8 @@ export async function generateMaxStressCases(
   plan: TestPlan,
   baseSeed = 501,
   count = 1,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  strictLeetCodeSignature?: MethodSignature | null
 ): Promise<{
   cases: GeneratedTestCase[];
   skippedReason: string | null;
@@ -484,6 +598,16 @@ export async function generateMaxStressCases(
     if (gen.inputText.length > 2_400_000) {
       lastFailureReason = `Generated max-size input (${plan.sizeParam.name}=${maxSize}) exceeded the 2.4 MB execution payload cap.`;
       continue;
+    }
+    if (strictLeetCodeSignature) {
+      const driverCheck = validateLeetCodeDriverInput(
+        gen.inputText,
+        strictLeetCodeSignature
+      );
+      if (!driverCheck.valid) {
+        lastFailureReason = `Test generation problem: generated max-size input did not match the LeetCode driver format (${driverCheck.reason})`;
+        continue;
+      }
     }
 
     const val = await runValidatorInWorker(

@@ -2,6 +2,10 @@
 // from the problem's input format, output format, constraints, and code styles.
 
 import {
+  parseJsonFromResponseText,
+  readUpstreamJson,
+} from '../src/lib/apiResponse.js';
+import {
   type ApiReqLike,
   type ApiResLike,
   createRateLimiter,
@@ -44,7 +48,8 @@ Given:
 Your job:
 1. Write "generatorCode": Python defining \`def generate(seed: int, size: int, profile: str) -> str:\` using ONLY standard library (\`random.Random(seed)\`, \`json\`, \`math\`).
    - It MUST match \`inputFormatAndConstraints\` (arrays, graphs, trees, grids, strings, queries, multiple variables, etc.). Never force an \`n + integer array\` layout when the problem expects something else!
-   - If \`studentStyle\` is "leetcode" and \`methodSignature\` is provided (with NO Codeforces side), produce one JSON-encoded argument per line matching \`methodSignature.params\` in order (for ListNode/TreeNode use JSON lists like \`[1,2,null,3]\`).
+   - If \`studentStyle\` is "leetcode" and \`methodSignature\` is provided (with NO Codeforces side), ALWAYS output ONE valid JSON-encoded argument per line matching \`methodSignature.params\` in order — e.g. \`return "\\n".join([json.dumps(arr), json.dumps(k)])\`. NEVER use \`f"{len(arr)}\\n..."\`, space-joined arrays, Python single-quoted \`repr()\`, or unquoted strings for \`str\`/\`list[str]\`/\`list[list[int]]\`! For ListNode/TreeNode use JSON lists like \`[1,2,null,3]\`.
+   - When writing \`validatorCode\` in LeetCode mode, parse EVERY argument line with \`json.loads\` and verify the exact JSON types matching \`methodSignature.params\`.
    - If either side is Codeforces style, produce the standard competitive-programming stdin format matching \`inputFormatAndConstraints\`.
    - Respect \`size\` (clamp inside allowed bounds) and \`profile\` ("min", "max", "all_equal", "sorted", "reversed", "zero", "negatives", "duplicates", "extremes", "random"). Keep \`profile == "max"\` scalable with \`size\`.
 2. Write "validatorCode": Python defining \`def validate(input_text: str) -> tuple[bool, str]:\` that strictly validates EVERY constraint, token count, JSON format (when LeetCode), and range in \`inputFormatAndConstraints\`. Return \`(True, "ok")\` if valid, \`(False, "reason")\` otherwise.
@@ -249,14 +254,17 @@ export default async function handler(req: ApiReqLike, res: ApiResLike) {
 
     if (!apiRes.ok) {
       const errText = await apiRes.text();
-      return res.status(502).json({ error: `AI provider error: ${errText}` });
+      return res.status(502).json({
+        error: `Test planning failed (AI provider HTTP ${apiRes.status}): ${errText.slice(0, 240)}`,
+      });
     }
 
-    const data = (await apiRes.json()) as {
+    const data = await readUpstreamJson<{
       candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-    const validated = sanitizePlan(JSON.parse(rawText));
+    }>(apiRes, 'Test planning (AI provider response)');
+    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    const inner = parseJsonFromResponseText(rawText, 'Test planning');
+    const validated = sanitizePlan(inner);
     return res.status(200).json(validated);
   } catch (err) {
     return res.status(500).json({

@@ -2,6 +2,10 @@
 // and time limit (default 1s) from a full competitive-programming question.
 
 import {
+  parseJsonFromResponseText,
+  readUpstreamJson,
+} from '../src/lib/apiResponse.js';
+import {
   type ApiReqLike,
   type ApiResLike,
   createRateLimiter,
@@ -174,14 +178,17 @@ export default async function handler(req: ApiReqLike, res: ApiResLike) {
 
     if (!apiRes.ok) {
       const errText = await apiRes.text();
-      return res.status(502).json({ error: `AI provider error: ${errText}` });
+      return res.status(502).json({
+        error: `Question extraction failed (AI provider HTTP ${apiRes.status}): ${errText.slice(0, 240)}`,
+      });
     }
 
-    const data = (await apiRes.json()) as {
+    const data = await readUpstreamJson<{
       candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-    const validated = validateAndSanitizeOutput(JSON.parse(rawText));
+    }>(apiRes, 'Question extraction (AI provider response)');
+    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    const inner = parseJsonFromResponseText(rawText, 'Question extraction');
+    const validated = validateAndSanitizeOutput(inner);
     return res.status(200).json(validated);
   } catch (err) {
     return res.status(500).json({

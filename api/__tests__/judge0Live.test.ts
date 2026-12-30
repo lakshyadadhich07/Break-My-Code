@@ -203,4 +203,36 @@ sys.exit(0)`;
     expect(lcRes.body.results?.[0].error).toBeNull();
     expect(lcRes.body.results?.[0].stdout.trim()).toBe('[0,1]');
   }, 30_000);
+
+  it('5. compiles and runs C++ LeetCode driver using unordered_map, map, set, stack, and priority_queue via Judge0', async () => {
+    const stlCpp = `class Solution {
+public:
+    int combineContainers(vector<int>& nums) {
+        unordered_map<int, int> freq;
+        map<int, int> ordered;
+        set<int> uniq;
+        stack<int> st;
+        priority_queue<int> pq;
+        for (int x : nums) {
+            freq[x]++;
+            ordered[x]++;
+            uniq.insert(x);
+            st.push(x);
+            pq.push(x);
+        }
+        return static_cast<int>(freq.size() + ordered.size() + uniq.size()) + st.top() + pq.top();
+    }
+};`;
+    const sig = extractMethodSignature(stlCpp, 'cpp')!;
+    const wrapped = buildLeetCodeDriver(stlCpp, 'cpp', sig);
+    expect(wrapped.supported).toBe(true);
+    expect(wrapped.wrappedCode).toContain('#include <bits/stdc++.h>');
+    expect(wrapped.wrappedCode).toContain('using namespace std;');
+
+    const res = await callServerJudge0('cpp', wrapped.wrappedCode, '[3,1,3,2]');
+    expect(res.status).toBe(200);
+    expect(res.body.results?.[0].error).toBeNull();
+    // 3 unique keys * 3 containers (9) + st.top() (2) + pq.top() (3) = 14
+    expect(res.body.results?.[0].stdout.trim()).toBe('14');
+  }, 30_000);
 });

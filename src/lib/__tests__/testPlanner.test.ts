@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { extractMethodSignature } from '../codeStyle';
 import {
   generateValidatedSuite,
+  validateLeetCodeDriverInput,
   validateTestPlan,
   type PythonExecRunner,
 } from '../testPlanner';
@@ -99,5 +101,61 @@ describe('generateValidatedSuite', () => {
     expect(res.rejectedCount).toBe(1);
     expect(res.cases).toHaveLength(1);
     expect(res.cases[0].stdin).toBe('1\n5');
+  });
+
+  it('rejects generated LeetCode inputs that violate driver JSON format as a test generation problem', async () => {
+    const sig = extractMethodSignature(
+      'class Solution:\n    def kthDistinct(self, arr: List[str], k: int) -> str:\n        pass',
+      'python'
+    )!;
+
+    expect(validateLeetCodeDriverInput('["d","b","a"]\n2', sig).valid).toBe(true);
+    expect(validateLeetCodeDriverInput('3\nd b a\n2', sig).valid).toBe(false);
+    expect(validateLeetCodeDriverInput("['d','b','a']\n2", sig).valid).toBe(false);
+
+    const gridSig = extractMethodSignature(
+      'class Solution:\n    def transpose(self, matrix: List[List[int]]) -> List[List[int]]:\n        pass',
+      'python'
+    )!;
+    expect(validateLeetCodeDriverInput('[[1,2],[3,4]]', gridSig).valid).toBe(true);
+    expect(validateLeetCodeDriverInput('[1,2,3,4]', gridSig).valid).toBe(false);
+
+    const badGeneratorRunner: PythonExecRunner = {
+      run: async (code) => {
+        if (code.includes('generate(')) {
+          return {
+            stdout: '3\nd b a\n2\n',
+            stderr: '',
+            error: null,
+            timedOut: false,
+            durationMs: 1,
+          };
+        }
+        return {
+          stdout: JSON.stringify({ valid: true, reason: 'ok' }),
+          stderr: '',
+          error: null,
+          timedOut: false,
+          durationMs: 1,
+        };
+      },
+    };
+
+    const res = await generateValidatedSuite(
+      badGeneratorRunner,
+      {
+        ...DEMO_MAX_PAIR_SUM_PLAN,
+        allowedProfiles: ['min', 'random'],
+      },
+      10,
+      1,
+      undefined,
+      sig
+    );
+
+    expect(res.cases).toHaveLength(0);
+    expect(res.formatMismatchCount).toBe(2);
+    expect(res.error).toContain('Test generation problem:');
+    expect(res.error).toContain('LeetCode driver JSON format');
   });
 });

@@ -846,16 +846,7 @@ export function buildCppLeetCodeDriver(
     ? `    ${callExpr};\n    cout << ${printerCall(`arg${outIdx}`, outType)} << "\\n";`
     : `    ${cppRetType} __bmcRes = ${callExpr};\n    cout << ${printerCall('__bmcRes', outType)} << "\\n";`;
 
-  const wrappedCode = `#include <iostream>
-#include <vector>
-#include <string>
-#include <sstream>
-#include <queue>
-#include <algorithm>
-#include <unordered_set>
-#include <stdexcept>
-#include <cctype>
-#include <cstdlib>
+  const wrappedCode = `#include <bits/stdc++.h>
 using namespace std;
 
 ${nodeDefs.join('\n')}

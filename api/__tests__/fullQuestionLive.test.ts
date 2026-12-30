@@ -4,6 +4,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { extractMethodSignature } from '../../src/lib/codeStyle.ts';
 import { buildLeetCodeDriver } from '../../src/lib/driverGenerator.ts';
 import {
+  evaluateStudentExamples,
   resolveBruteForceCode,
   verifyPlanExamples,
 } from '../../src/lib/fullQuestion.ts';
@@ -11,6 +12,7 @@ import { validateExtractedQuestion } from '../../src/lib/questionExtractor.ts';
 import {
   type PythonExecRunner,
   generateValidatedSuite,
+  validateLeetCodeDriverInput,
   validateTestPlan,
 } from '../../src/lib/testPlanner.ts';
 import { classifyComparisonResult } from '../../src/lib/testRunner.ts';
@@ -416,4 +418,218 @@ int main() {
       expect(cmp.kind).toBe('pass');
     }
   }, 60_000);
+
+  it('4. LeetCode kthDistinct (string[], int -> string including "") passes extraction, planning, format check, and Judge0/Python across all 4 languages', async () => {
+    const question = `2053. Kth Distinct String in an Array
+A distinct string is a string that is present only once in an array.
+Given an array of strings arr, and an integer k, return the kth distinct string present in arr. If there are fewer than k distinct strings, return an empty string "".
+Example 1: Input: arr = ["d","b","c","b","c","a"], k = 2 Output: "a"
+Example 2: Input: arr = ["aaa","aa","a"], k = 1 Output: "aaa"
+Example 3: Input: arr = ["a","b","a"], k = 3 Output: ""
+Constraints: 1 <= k <= arr.length <= 1000, 1 <= arr[i].length <= 5, arr[i] consists of lowercase English letters.`;
+
+    const extracted = await invokeExtract(question);
+    expect(extracted.examples.length).toBeGreaterThanOrEqual(3);
+    expect(extracted.suggestedSignature?.methodName).toBe('kthDistinct');
+
+    const sig = extracted.suggestedSignature!;
+    const plan = await invokePlanTests({
+      inputFormatAndConstraints: extracted.inputFormatAndConstraints,
+      outputFormat: extracted.outputFormat,
+      timeLimitSec: extracted.timeLimitSec,
+      mode: 'full_question',
+      studentStyle: 'leetcode',
+      correctStyle: 'leetcode',
+      methodSignature: sig,
+      questionText: question,
+      examples: extracted.examples,
+    });
+    expect(plan.supported).toBe(true);
+    expect(plan.bruteForceCode).toBeTruthy();
+
+    const exCheck = await verifyPlanExamples(
+      localPythonRunner,
+      plan,
+      extracted.examples,
+      'leetcode',
+      sig
+    );
+    expect(exCheck.ok).toBe(true);
+
+    const suite = await generateValidatedSuite(
+      localPythonRunner,
+      plan,
+      404,
+      3,
+      undefined,
+      sig
+    );
+    expect(suite.error).toBeNull();
+    expect(suite.cases.length).toBeGreaterThan(0);
+    for (const c of suite.cases) {
+      expect(validateLeetCodeDriverInput(c.stdin, sig).valid).toBe(true);
+    }
+
+    const bf = resolveBruteForceCode(plan.bruteForceCode!, 'leetcode', sig);
+    expect(bf.ok).toBe(true);
+    const stdins = [
+      ...exCheck.convertedExamples.map((e) => e.input),
+      ...suite.cases.slice(0, 2).map((c) => c.stdin),
+    ];
+
+    const studentSolutions = {
+      python: `class Solution:\n    def kthDistinct(self, arr: List[str], k: int) -> str:\n        counts = {}\n        for s in arr: counts[s] = counts.get(s, 0) + 1\n        for s in arr:\n            if counts[s] == 1:\n                k -= 1\n                if k == 0: return s\n        return ""`,
+      java: `class Solution {\n    public String kthDistinct(String[] arr, int k) {\n        Map<String, Integer> m = new HashMap<>();\n        for (String s : arr) m.put(s, m.getOrDefault(s, 0) + 1);\n        for (String s : arr) if (m.get(s) == 1 && --k == 0) return s;\n        return "";\n    }\n}`,
+      cpp: `class Solution {\npublic:\n    string kthDistinct(vector<string>& arr, int k) {\n        unordered_map<string, int> m;\n        for (auto& s : arr) m[s]++;\n        for (auto& s : arr) if (m[s] == 1 && --k == 0) return s;\n        return "";\n    }\n};`,
+      javascript: `/**\n * @param {string[]} arr\n * @param {number} k\n * @return {string}\n */\nvar kthDistinct = function(arr, k) {\n    const m = new Map();\n    for (const s of arr) m.set(s, (m.get(s) || 0) + 1);\n    for (const s of arr) if (m.get(s) === 1 && --k === 0) return s;\n    return "";\n};`,
+    } as const;
+
+    const bfGeneratedOuts = await Promise.all(
+      suite.cases.slice(0, 2).map((c) => localPythonRunner.run(bf.code, c.stdin, 3000))
+    );
+
+    for (const lang of ['python', 'java', 'cpp', 'javascript'] as const) {
+      const code = studentSolutions[lang];
+      const lSig = extractMethodSignature(code, lang)!;
+      const drv = buildLeetCodeDriver(code, lang, lSig);
+      expect(drv.supported).toBe(true);
+
+      const results =
+        lang === 'python'
+          ? await Promise.all(stdins.map((s) => localPythonRunner.run(drv.wrappedCode, s, 3000)))
+          : (await invokeJudge0(lang, drv.wrappedCode, stdins)).map((r) => ({
+              stdout: r.stdout,
+              stderr: r.stderr,
+              error: r.error,
+              timedOut: r.timedOut,
+              durationMs: r.durationMs,
+            }));
+
+      const exEvals = await evaluateStudentExamples(
+        exCheck.convertedExamples,
+        results.slice(0, exCheck.convertedExamples.length),
+        'leetcode',
+        lSig
+      );
+      for (const ev of exEvals) {
+        expect(ev.kind).toBe('pass');
+      }
+
+      for (let i = 0; i < bfGeneratedOuts.length; i++) {
+        const cmp = classifyComparisonResult(
+          results[exCheck.convertedExamples.length + i],
+          bfGeneratedOuts[i],
+          { allowEmptyStringResult: true }
+        );
+        expect(cmp.kind).toBe('pass');
+      }
+    }
+  }, 120_000);
+
+  it('5. LeetCode two strings (str, str -> bool) and 2D int[][] matrix (list[list[int]] -> int) pass extraction, planning, format validation, and Judge0 across languages', async () => {
+    // A: Two string arguments (Valid Anagram)
+    const strQuestion = `242. Valid Anagram
+Given two strings s and t, return true if t is an anagram of s, and false otherwise.
+Example 1: Input: s = "anagram", t = "nagaram" Output: true
+Example 2: Input: s = "rat", t = "car" Output: false
+Constraints: 1 <= s.length, t.length <= 50000, s and t consist of lowercase English letters.`;
+
+    const extStr = await invokeExtract(strQuestion);
+    const sigStr = extStr.suggestedSignature!;
+    const planStr = await invokePlanTests({
+      inputFormatAndConstraints: extStr.inputFormatAndConstraints,
+      outputFormat: extStr.outputFormat,
+      timeLimitSec: 1,
+      mode: 'full_question',
+      studentStyle: 'leetcode',
+      correctStyle: 'leetcode',
+      methodSignature: sigStr,
+      questionText: strQuestion,
+      examples: extStr.examples,
+    });
+    expect(planStr.supported).toBe(true);
+    const strExCheck = await verifyPlanExamples(
+      localPythonRunner,
+      planStr,
+      extStr.examples,
+      'leetcode',
+      sigStr
+    );
+    expect(strExCheck.ok).toBe(true);
+    const strSuite = await generateValidatedSuite(
+      localPythonRunner,
+      planStr,
+      505,
+      2,
+      undefined,
+      sigStr
+    );
+    expect(strSuite.error).toBeNull();
+    for (const c of strSuite.cases) {
+      expect(validateLeetCodeDriverInput(c.stdin, sigStr).valid).toBe(true);
+    }
+
+    const anagramCpp = `class Solution {\npublic:\n    bool isAnagram(string s, string t) {\n        if (s.size() != t.size()) return false;\n        int c[26] = {};\n        for (char ch : s) c[ch-'a']++;\n        for (char ch : t) if (--c[ch-'a'] < 0) return false;\n        return true;\n    }\n};`;
+    const cppDrv = buildLeetCodeDriver(anagramCpp, 'cpp', extractMethodSignature(anagramCpp, 'cpp')!);
+    expect(cppDrv.supported).toBe(true);
+    const strStdins = strExCheck.convertedExamples.map((e) => e.input);
+    const cppRes = await invokeJudge0('cpp', cppDrv.wrappedCode, strStdins);
+    expect(cppRes[0].error).toBeNull();
+    expect(cppRes[0].stdout.trim()).toBe('true');
+    expect(cppRes[1].stdout.trim()).toBe('false');
+
+    // B: 2D int[][] matrix (Matrix Diagonal Sum)
+    const gridQuestion = `1572. Matrix Diagonal Sum
+Given a square matrix mat, return the sum of the matrix diagonals.
+Only include the sum of all the elements on the primary diagonal and all the elements on the secondary diagonal that are not part of the primary diagonal.
+Example 1: Input: mat = [[1,2,3],[4,5,6],[7,8,9]] Output: 25
+Example 2: Input: mat = [[5]] Output: 5
+Constraints: n == mat.length == mat[i].length, 1 <= n <= 100, 1 <= mat[i][j] <= 100.`;
+
+    const extGrid = await invokeExtract(gridQuestion);
+    const sigGrid = extGrid.suggestedSignature!;
+    const planGrid = await invokePlanTests({
+      inputFormatAndConstraints: extGrid.inputFormatAndConstraints,
+      outputFormat: extGrid.outputFormat,
+      timeLimitSec: 1,
+      mode: 'full_question',
+      studentStyle: 'leetcode',
+      correctStyle: 'leetcode',
+      methodSignature: sigGrid,
+      questionText: gridQuestion,
+      examples: extGrid.examples,
+    });
+    expect(planGrid.supported).toBe(true);
+    const gridExCheck = await verifyPlanExamples(
+      localPythonRunner,
+      planGrid,
+      extGrid.examples,
+      'leetcode',
+      sigGrid
+    );
+    expect(gridExCheck.ok).toBe(true);
+    const gridSuite = await generateValidatedSuite(
+      localPythonRunner,
+      planGrid,
+      606,
+      2,
+      undefined,
+      sigGrid
+    );
+    expect(gridSuite.error).toBeNull();
+    for (const c of gridSuite.cases) {
+      expect(validateLeetCodeDriverInput(c.stdin, sigGrid).valid).toBe(true);
+    }
+
+    const diagJs = `/**\n * @param {number[][]} mat\n * @return {number}\n */\nvar diagonalSum = function(mat) {\n    let s = 0, n = mat.length;\n    for (let i = 0; i < n; i++) {\n        s += mat[i][i];\n        if (i !== n - 1 - i) s += mat[i][n - 1 - i];\n    }\n    return s;\n};`;
+    const diagSig = extractMethodSignature(diagJs, 'javascript')!;
+    expect(diagSig.unsupportedTypes).toEqual([]);
+    const jsDrv = buildLeetCodeDriver(diagJs, 'javascript', diagSig);
+    expect(jsDrv.supported).toBe(true);
+    const gridStdins = gridExCheck.convertedExamples.map((e) => e.input);
+    const jsRes = await invokeJudge0('javascript', jsDrv.wrappedCode, gridStdins);
+    expect(jsRes[0].error).toBeNull();
+    expect(jsRes[0].stdout.trim()).toBe('25');
+    expect(jsRes[1].stdout.trim()).toBe('5');
+  }, 120_000);
 });

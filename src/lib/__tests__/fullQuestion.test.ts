@@ -283,4 +283,42 @@ describe('4B full-question trust rules', () => {
     expect(bfClassForCf.ok).toBe(false);
     expect(bfClassForCf.error).toContain('LeetCode class/function instead of reading standard input');
   });
+
+  it('allows valid empty string "" returns on LeetCode str problems (e.g. kthDistinct Example 3)', async () => {
+    const sig = extractMethodSignature(
+      'class Solution:\n    def kthDistinct(self, arr: List[str], k: int) -> str:\n        pass',
+      'python'
+    )!;
+    const converted = [
+      {
+        input: convertExampleInputForDriver('arr = ["d","b","c","b","c","a"], k = 2', sig),
+        expectedOutput: convertExampleOutputForDriver('"a"', sig),
+      },
+      {
+        input: convertExampleInputForDriver('arr = ["a","b","a"], k = 3', sig),
+        expectedOutput: convertExampleOutputForDriver('""', sig),
+      },
+    ];
+    expect(converted[1].input).toBe('["a","b","a"]\n3');
+    expect(converted[1].expectedOutput).toBe('');
+
+    const evals = await evaluateStudentExamples(
+      converted,
+      [
+        { stdout: 'a\n', stderr: '', error: null, timedOut: false, durationMs: 1 },
+        { stdout: '\n', stderr: '', error: null, timedOut: false, durationMs: 1 },
+      ],
+      'leetcode',
+      sig
+    );
+    expect(evals[0].kind).toBe('pass');
+    expect(evals[1].kind).toBe('pass');
+
+    const cmpGen = classifyComparisonResult(
+      { stdout: '\n', stderr: '', error: null, timedOut: false, durationMs: 1 },
+      { stdout: '\n', stderr: '', error: null, timedOut: false, durationMs: 1 },
+      { allowEmptyStringResult: true }
+    );
+    expect(cmpGen.kind).toBe('pass');
+  });
 });

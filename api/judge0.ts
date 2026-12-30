@@ -1,6 +1,10 @@
 // Serverless Judge0 proxy & batch execution handler.
 // Keeps execution credentials strictly on the server.
 import {
+  parseJsonFromResponseText,
+  readUpstreamJson,
+} from '../src/lib/apiResponse.js';
+import {
   type ApiReqLike,
   type ApiResLike,
   createRateLimiter,
@@ -169,11 +173,13 @@ async function resolveLanguageIds(
       { maxRetries: 1, baseDelayMs: 250, ...retryOpts }
     );
     if (res.ok) {
-      const langs = (await res.json()) as Array<{
-        id?: number;
-        name?: string;
-        is_archived?: boolean;
-      }>;
+      const langs = await readUpstreamJson<
+        Array<{
+          id?: number;
+          name?: string;
+          is_archived?: boolean;
+        }>
+      >(res, 'Code execution language lookup');
       if (Array.isArray(langs)) {
         const active = langs.filter((l) => typeof l.id === 'number' && !l.is_archived);
         const extractVersion = (name: string): number => {
@@ -424,7 +430,26 @@ export default async function handler(req: ApiReqLike, res: ApiResLike) {
       return sendTransientFailure(res, submitRes.status, errText, 'submission');
     }
 
-    const tokenObjs = (await submitRes.json()) as Array<{ token?: string }>;
+    let tokenObjs: Array<{ token?: string }>;
+    if (typeof submitRes.text === 'function') {
+      const submitText = await submitRes.text();
+      try {
+        tokenObjs = parseJsonFromResponseText<Array<{ token?: string }>>(
+          submitText,
+          'Code execution submission'
+        );
+      } catch {
+        return sendTransientFailure(res, submitRes.status || 502, submitText, 'submission (non-JSON response)');
+      }
+    } else {
+      tokenObjs = (await submitRes.json()) as Array<{ token?: string }>;
+    }
+    if (!Array.isArray(tokenObjs)) {
+      return res.status(503).json({
+        error: 'Code execution submission failed: upstream service returned an unexpected non-array JSON response.',
+        serviceUnavailable: true,
+      });
+    }
     const tokens = tokenObjs.map((t) => t.token).filter((t): t is string => Boolean(t));
     if (tokens.length !== cases.length) {
       return res.status(503).json({
@@ -448,9 +473,21 @@ export default async function handler(req: ApiReqLike, res: ApiResLike) {
         return sendTransientFailure(res, pollRes.status, errText, 'polling');
       }
 
-      const pollData = (await pollRes.json()) as {
-        submissions?: Judge0SubmissionResponse[];
-      };
+      let pollData: { submissions?: Judge0SubmissionResponse[] };
+      if (typeof pollRes.text === 'function') {
+        const pollText = await pollRes.text();
+        try {
+          pollData = parseJsonFromResponseText<{
+            submissions?: Judge0SubmissionResponse[];
+          }>(pollText, 'Code execution polling');
+        } catch {
+          return sendTransientFailure(res, pollRes.status || 502, pollText, 'polling (non-JSON response)');
+        }
+      } else {
+        pollData = (await pollRes.json()) as {
+          submissions?: Judge0SubmissionResponse[];
+        };
+      }
       latestSubs = pollData.submissions ?? [];
       const stillPending =
         latestSubs.length < tokens.length ||

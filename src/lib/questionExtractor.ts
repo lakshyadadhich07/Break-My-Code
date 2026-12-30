@@ -1,3 +1,4 @@
+import { parseApiJsonResponse } from './apiResponse.ts';
 import {
   type MethodSignature,
   collectUnsupportedTypes,
@@ -134,14 +135,12 @@ export async function extractQuestionDetails(
     signal,
   });
 
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(
-      (data as { error?: string }).error || `Extraction failed (${res.status}).`
-    );
+  const parsed = await parseApiJsonResponse(res, 'Question extraction');
+  if (!parsed.ok) {
+    throw new Error(parsed.errorMessage || `Question extraction failed (${res.status}).`);
   }
 
-  return validateExtractedQuestion(data);
+  return validateExtractedQuestion(parsed.data);
 }
 
 export function canConfirmQuestionRules(state: ProblemInputState): boolean {
