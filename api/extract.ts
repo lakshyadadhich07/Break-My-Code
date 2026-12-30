@@ -7,8 +7,8 @@ import {
   createRateLimiter,
   extractClientIp,
   parseJsonBodyWithLimit,
-} from '../src/lib/apiSecurity.ts';
-import { fetchWithRetry } from '../src/lib/httpRetry.ts';
+} from '../src/lib/apiSecurity.js';
+import { fetchWithRetry } from '../src/lib/httpRetry.js';
 
 const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 const MAX_QUESTION_CHARS = 30_000;

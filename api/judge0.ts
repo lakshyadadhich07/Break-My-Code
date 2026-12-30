@@ -6,8 +6,8 @@ import {
   createRateLimiter,
   extractClientIp,
   parseJsonBodyWithLimit,
-} from '../src/lib/apiSecurity.ts';
-import { reorderJavaForSingleFileRunner } from '../src/lib/javaReorder.ts';
+} from '../src/lib/apiSecurity.js';
+import { reorderJavaForSingleFileRunner } from '../src/lib/javaReorder.js';
 
 type SupportedLanguage = 'python' | 'cpp' | 'java' | 'javascript';
 
