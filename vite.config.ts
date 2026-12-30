@@ -28,9 +28,19 @@ function localApiPlugin(): Plugin {
         }
 
         try {
+          const MAX_DEV_BODY_BYTES = 3 * 1024 * 1024 + 65536;
           const chunks: Buffer[] = [];
+          let totalBytes = 0;
           for await (const chunk of req) {
-            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            totalBytes += buf.length;
+            if (totalBytes > MAX_DEV_BODY_BYTES) {
+              res.statusCode = 413;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: 'Request payload is too large.' }));
+              return;
+            }
+            chunks.push(buf);
           }
           const rawBody = Buffer.concat(chunks).toString('utf8');
 

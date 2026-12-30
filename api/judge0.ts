@@ -1,5 +1,12 @@
 // Serverless Judge0 proxy & batch execution handler.
-// Keeps JUDGE0_API_URL and JUDGE0_API_KEY strictly on the server.
+// Keeps execution credentials strictly on the server.
+import {
+  type ApiReqLike,
+  type ApiResLike,
+  createRateLimiter,
+  extractClientIp,
+  parseJsonBodyWithLimit,
+} from '../src/lib/apiSecurity.ts';
 import { reorderJavaForSingleFileRunner } from '../src/lib/javaReorder.ts';
 
 type SupportedLanguage = 'python' | 'cpp' | 'java' | 'javascript';
@@ -39,17 +46,6 @@ interface Judge0SubmissionResponse {
   };
 }
 
-interface ReqLike {
-  method?: string;
-  headers: Record<string, string | string[] | undefined>;
-  body?: unknown;
-}
-
-interface ResLike {
-  status: (code: number) => ResLike;
-  json: (data: unknown) => void;
-}
-
 const DEFAULT_LANG_IDS: Record<SupportedLanguage, number> = {
   java: 62,
   cpp: 54,
@@ -60,6 +56,7 @@ const DEFAULT_LANG_IDS: Record<SupportedLanguage, number> = {
 const MAX_CODE_CHARS = 60_000;
 const MAX_STDIN_CHARS = 2_500_000;
 const MAX_BATCH_CASES = 20;
+const MAX_REQUEST_BYTES = 3 * 1024 * 1024;
 const POLL_MAX_WAIT_MS = 25_000;
 const ENFORCED_MEMORY_MIN_KB = 524_288; // 512 MB
 
@@ -67,24 +64,8 @@ const TRANSIENT_STATUSES = new Set([429, 502, 503]);
 const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_BACKOFF_BASE_MS = 350;
 
-const RATE_LIMIT_WINDOW_MS = 60_000;
-const RATE_LIMIT_MAX = 40;
-const ipHits = new Map<string, number[]>();
+const isRateLimited = createRateLimiter(40, 60_000);
 const languageCache = new Map<string, Record<SupportedLanguage, number>>();
-
-function isRateLimited(ip: string): boolean {
-  const now = Date.now();
-  const timestamps = (ipHits.get(ip) || []).filter(
-    (t) => now - t < RATE_LIMIT_WINDOW_MS
-  );
-  if (timestamps.length >= RATE_LIMIT_MAX) {
-    ipHits.set(ip, timestamps);
-    return true;
-  }
-  timestamps.push(now);
-  ipHits.set(ip, timestamps);
-  return false;
-}
 
 export function buildJudge0Headers(
   apiUrl: string,
@@ -293,7 +274,7 @@ function isQuotaStatus(status: number, bodyText: string): boolean {
 }
 
 function sendTransientFailure(
-  res: ResLike,
+  res: ApiResLike,
   status: number,
   bodyText: string,
   context: string
@@ -318,15 +299,12 @@ function sendTransientFailure(
   });
 }
 
-export default async function handler(req: ReqLike, res: ResLike) {
+export default async function handler(req: ApiReqLike, res: ApiResLike) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const forwarded = req.headers['x-forwarded-for'];
-  const ip = Array.isArray(forwarded)
-    ? forwarded[0]
-    : forwarded?.split(',')[0]?.trim() || 'local';
+  const ip = extractClientIp(req.headers);
 
   if (isRateLimited(ip)) {
     return res.status(429).json({
@@ -335,28 +313,18 @@ export default async function handler(req: ReqLike, res: ResLike) {
     });
   }
 
+  const body = parseJsonBodyWithLimit(req, res, MAX_REQUEST_BYTES);
+  if (!body) return;
+
   const rawUrl = process.env.JUDGE0_API_URL?.trim();
   if (!rawUrl) {
     return res.status(500).json({
       error:
-        'Server is missing JUDGE0_API_URL. Add JUDGE0_API_URL (and JUDGE0_API_KEY if needed) to .env.',
+        'The remote code runner is not configured on this server yet. Python still runs directly in your browser.',
     });
   }
   const baseUrl = rawUrl.replace(/\/+$/, '');
   const apiKey = process.env.JUDGE0_API_KEY?.trim() || '';
-
-  let parsedBody: unknown;
-  try {
-    parsedBody = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
-  } catch {
-    return res.status(400).json({ error: 'Invalid JSON request body.' });
-  }
-
-  if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
-    return res.status(400).json({ error: 'Request body must be a JSON object.' });
-  }
-
-  const body = parsedBody as Record<string, unknown>;
   const language = body.language as SupportedLanguage;
   if (!['python', 'cpp', 'java', 'javascript'].includes(language)) {
     return res.status(400).json({ error: 'Unsupported execution language.' });
@@ -415,13 +383,13 @@ export default async function handler(req: ReqLike, res: ResLike) {
   try {
     headers = buildJudge0Headers(baseUrl, apiKey);
   } catch {
-    return res.status(500).json({ error: 'JUDGE0_API_URL is not a valid URL.' });
+    return res.status(500).json({ error: 'The remote code runner URL configuration is invalid.' });
   }
 
   const host = new URL(baseUrl).hostname.toLowerCase();
   if ((host === 'rapidapi.com' || host.endsWith('.rapidapi.com')) && !apiKey) {
     return res.status(500).json({
-      error: 'JUDGE0_API_KEY is required when using a RapidAPI Judge0 endpoint.',
+      error: 'The remote code runner credentials are not configured on this server.',
     });
   }
 

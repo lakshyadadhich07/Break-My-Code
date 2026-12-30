@@ -287,3 +287,213 @@ if __name__ == "__main__":
   signatureConfirmed: false,
   demoTestPlan: DEMO_MAX_PAIR_SUM_PLAN,
 };
+
+export const BUGGY_JAVA_EXAMPLE_STATE: ProblemInputState = {
+  title: 'Maximum Pair Sum (Java)',
+  studentCode: `import java.io.*;
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        BufferedReader br = new BufferedReader(new InputStreamReader(System.in));
+        String line1 = br.readLine();
+        if (line1 == null || line1.trim().isEmpty()) return;
+        int n = Integer.parseInt(line1.trim());
+        StringTokenizer st = new StringTokenizer(br.readLine());
+        int[] a = new int[n];
+        for (int i = 0; i < n; i++) {
+            a[i] = Integer.parseInt(st.nextToken());
+        }
+        if (n == 1) {
+            System.out.println(a[0]);
+            return;
+        }
+        // Buggy: initializes top two values to 0 instead of minimum integer
+        int max1 = 0, max2 = 0;
+        for (int x : a) {
+            if (x >= max1) {
+                max2 = max1;
+                max1 = x;
+            } else if (x > max2) {
+                max2 = x;
+            }
+        }
+        System.out.println(max1 + max2);
+    }
+}
+`,
+  studentLang: 'java',
+  studentStyle: 'codeforces',
+  studentStyleManual: false,
+  mode: 'correct_code',
+  correctCode: `# Working solution (handles n = 1 and negative numbers)
+import sys
+
+def solve():
+    data = sys.stdin.read().strip().split()
+    if not data:
+        return
+    n = int(data[0])
+    nums = list(map(int, data[1:1+n]))
+    if n < 2:
+        print(nums[0] if n == 1 else 0)
+        return
+    nums.sort()
+    print(nums[-1] + nums[-2])
+
+if __name__ == "__main__":
+    solve()
+`,
+  correctLang: 'python',
+  correctStyle: 'codeforces',
+  correctStyleManual: false,
+  questionText: BUGGY_EXAMPLE_STATE.questionText,
+  inputFormatAndConstraints: BUGGY_EXAMPLE_STATE.inputFormatAndConstraints,
+  outputFormat: BUGGY_EXAMPLE_STATE.outputFormat,
+  timeLimitSec: 1,
+  examples: [],
+  questionExtracted: true,
+  questionConfirmed: true,
+  ambiguities: [],
+  ambiguitiesResolved: true,
+  examplesDetected: false,
+  methodSignature: null,
+  signatureConfirmed: false,
+  demoTestPlan: DEMO_MAX_PAIR_SUM_PLAN,
+};
+
+export const DEMO_LEETCODE_MAX_SUBARRAY_PLAN: TestPlan = {
+  constraintSummary: 'nums array of length n in [1, 100000] with nums[i] in [-10000, 10000].',
+  sizeParam: {
+    name: 'n',
+    min: 1,
+    max: 100000,
+    defaultSmall: 10,
+    defaultStress: 5000,
+  },
+  allowedProfiles: [
+    'min',
+    'max',
+    'all_equal',
+    'sorted',
+    'reversed',
+    'zero',
+    'negatives',
+    'duplicates',
+    'extremes',
+    'random',
+  ],
+  generatorCode: `import json, random
+
+def generate(seed: int, size: int, profile: str) -> str:
+    rng = random.Random(seed)
+    lo, hi = -10000, 10000
+    n = max(1, min(100000, int(size)))
+    if profile == "min":
+        n = 1
+    elif profile == "max":
+        n = max(2, n)
+    if profile == "all_equal":
+        v = rng.randint(lo, hi)
+        arr = [v] * n
+    elif profile == "zero":
+        arr = [0] * n
+    elif profile == "negatives":
+        arr = [rng.randint(lo, -1) for _ in range(n)]
+    elif profile == "extremes":
+        arr = [lo if rng.random() < 0.5 else hi for _ in range(n)]
+    elif profile == "duplicates" and n >= 2:
+        pool = [rng.randint(lo, hi), rng.randint(lo, hi)]
+        arr = [rng.choice(pool) for _ in range(n)]
+    else:
+        arr = [rng.randint(lo, hi) for _ in range(n)]
+    if profile == "sorted":
+        arr.sort()
+    elif profile == "reversed":
+        arr.sort(reverse=True)
+    return json.dumps(arr)
+`,
+  validatorCode: `import json
+
+def validate(input_text: str):
+    lines = [l for l in input_text.strip().splitlines() if l.strip()]
+    if len(lines) != 1:
+        return (False, "Expected 1 JSON line for nums")
+    try:
+        arr = json.loads(lines[0])
+    except Exception:
+        return (False, "Invalid JSON array")
+    if not isinstance(arr, list):
+        return (False, "nums must be a JSON list")
+    if len(arr) < 1 or len(arr) > 100000:
+        return (False, f"len(nums)={len(arr)} outside [1, 100000]")
+    for i, val in enumerate(arr):
+        if isinstance(val, bool) or not isinstance(val, int):
+            return (False, f"Element {i} is not an integer")
+        if val < -10000 or val > 10000:
+            return (False, f"Element {i}={val} outside [-10000, 10000]")
+    return (True, "ok")
+`,
+  checkerCode: null,
+  bruteForceCode: null,
+  supported: true,
+  unsupportedReason: '',
+  ambiguities: [],
+};
+
+export const BUGGY_LEETCODE_EXAMPLE_STATE: ProblemInputState = {
+  title: 'Maximum Subarray (LeetCode)',
+  studentCode: `from typing import List
+
+class Solution:
+    def maxSubArray(self, nums: List[int]) -> int:
+        # Buggy: resets best to 0, which returns 0 when all elements are negative
+        best = 0
+        cur = 0
+        for x in nums:
+            cur = max(0, cur + x)
+            best = max(best, cur)
+        return best
+`,
+  studentLang: 'python',
+  studentStyle: 'leetcode',
+  studentStyleManual: false,
+  mode: 'correct_code',
+  correctCode: `from typing import List
+
+class Solution:
+    def maxSubArray(self, nums: List[int]) -> int:
+        best = nums[0]
+        cur = nums[0]
+        for x in nums[1:]:
+            cur = max(x, cur + x)
+            best = max(best, cur)
+        return best
+`,
+  correctLang: 'python',
+  correctStyle: 'leetcode',
+  correctStyleManual: false,
+  questionText:
+    'Given an integer array nums (1 <= len(nums) <= 10^5, -10^4 <= nums[i] <= 10^4), find the contiguous subarray with the largest sum and return its sum.',
+  inputFormatAndConstraints:
+    'Single JSON list nums of length n (1 <= n <= 10^5) with -10^4 <= nums[i] <= 10^4.',
+  outputFormat: 'Return a single integer: the maximum subarray sum.',
+  timeLimitSec: 1,
+  examples: [],
+  questionExtracted: true,
+  questionConfirmed: true,
+  ambiguities: [],
+  ambiguitiesResolved: true,
+  examplesDetected: false,
+  methodSignature: {
+    className: 'Solution',
+    methodName: 'maxSubArray',
+    params: [{ name: 'nums', type: 'list[int]' }],
+    returnType: 'int',
+    inPlaceParamIndex: null,
+    anyOrder: false,
+    unsupportedTypes: [],
+  },
+  signatureConfirmed: true,
+  demoTestPlan: DEMO_LEETCODE_MAX_SUBARRAY_PLAN,
+};

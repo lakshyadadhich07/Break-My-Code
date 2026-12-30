@@ -42,7 +42,7 @@ interface AddCodeScreenProps {
   validationError: string | null;
   onExtractQuestion: () => Promise<boolean>;
   onStartBreakIt: () => void;
-  onTryBuggyExample: () => void;
+  onTryBuggyExample: (variant?: 'python' | 'java' | 'leetcode') => void;
 }
 
 const TYPE_CHOICES = [
@@ -239,17 +239,33 @@ export function AddCodeScreen({
         <div>
           <h1 className="page-title">Add your code and problem rules</h1>
           <p className="field-help">
-            Paste your solution below, pick Codeforces or LeetCode style, and we will build a validated test generator to find a minimal failing case.
+            Paste your solution below, pick full-program or class-method style, and we will build tests to find a minimal failing case.
           </p>
         </div>
-        <button
-          type="button"
-          className="btn btn-coral"
-          onClick={onTryBuggyExample}
-        >
-          <Zap size={15} />
-          Try a buggy example
-        </button>
+        <div className="example-presets-row">
+          <button
+            type="button"
+            className="btn btn-coral"
+            onClick={() => onTryBuggyExample('python')}
+          >
+            <Zap size={15} />
+            Try a buggy example
+          </button>
+          <button
+            type="button"
+            className="chip-btn"
+            onClick={() => onTryBuggyExample('java')}
+          >
+            Try Java example
+          </button>
+          <button
+            type="button"
+            className="chip-btn"
+            onClick={() => onTryBuggyExample('leetcode')}
+          >
+            Try LeetCode example
+          </button>
+        </div>
       </div>
 
       <div className="setup-grid">
@@ -1021,7 +1037,7 @@ export function AddCodeScreen({
         <p className="disclosure-note">
           <Info size={15} />
           <span>
-            Privacy notice: Your code and problem details are sent to Google Gemini (AI analysis) and an execution service to run tests.
+            Privacy notice: Your code and problem details are sent to Google Gemini (AI analysis) and OnlineCompiler.io (code execution).
           </span>
         </p>
 

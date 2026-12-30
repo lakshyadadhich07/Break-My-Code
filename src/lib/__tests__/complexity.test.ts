@@ -98,8 +98,10 @@ describe('4C/4E-pre complexity, baseline subtraction, uncertain separation, and 
       constraintsText: '1 <= n <= 2*10^5',
     });
     expect(inseparable.bestFitModel).toBeNull();
+    expect(inseparable.empiricalFitLabel).toBe('O(n) to O(n log n)');
+    expect(inseparable.extrapolatedRangeMs).not.toBeNull();
     expect(inseparable.empiricalConfidence).toBe('low');
-    expect(inseparable.cannotSeparateReason).toContain('separate');
+    expect(inseparable.cannotSeparateReason).toContain('O(n) to O(n log n)');
   });
 
   it('grows adaptive benchmark sizes beyond small inputs until rising above startup overhead', async () => {

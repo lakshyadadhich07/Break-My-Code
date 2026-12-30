@@ -1,12 +1,21 @@
 // Serverless function for Break My Code AI Coach (Vercel / standard Node req/res)
-// Keeps API key on the server only and enforces per-IP rate limiting.
+// Keeps credentials on the server only and enforces per-IP rate and payload limits.
 
+import {
+  type ApiReqLike,
+  type ApiResLike,
+  createRateLimiter,
+  extractClientIp,
+  parseJsonBodyWithLimit,
+} from '../src/lib/apiSecurity.ts';
 import { fetchWithRetry } from '../src/lib/httpRetry.ts';
 
 const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 const ALLOWED_MODES = new Set(['hint1', 'hint2', 'hint3', 'solution', 'analysis', 'insights']);
 const MAX_CODE_CHARS = 30_000;
 const MAX_TEXT_CHARS = 15_000;
+const MAX_REQUEST_BYTES = 128 * 1024;
+const isRateLimited = createRateLimiter(20, 60_000);
 const SYSTEM_PROMPT = `You are the coach inside Break My Code, a debugging tool for students.
 You receive: problem statement, constraints, time limit, the student's code,
 measured test results, the smallest failing case (if any), the requested
@@ -52,44 +61,12 @@ Return only JSON:
 }
 Use empty values for fields that do not apply to the mode (empty array [] for "patterns" when mode is not "insights", and at most 2 items when mode is "insights").`;
 
-const RATE_LIMIT_WINDOW_MS = 60_000;
-const RATE_LIMIT_MAX = 20;
-const ipHits = new Map<string, number[]>();
-
-function isRateLimited(ip: string): boolean {
-  const now = Date.now();
-  const timestamps = (ipHits.get(ip) || []).filter(
-    (t) => now - t < RATE_LIMIT_WINDOW_MS
-  );
-  if (timestamps.length >= RATE_LIMIT_MAX) {
-    ipHits.set(ip, timestamps);
-    return true;
-  }
-  timestamps.push(now);
-  ipHits.set(ip, timestamps);
-  return false;
-}
-
-interface ReqLike {
-  method?: string;
-  headers: Record<string, string | string[] | undefined>;
-  body?: unknown;
-}
-
-interface ResLike {
-  status: (code: number) => ResLike;
-  json: (data: unknown) => void;
-}
-
-export default async function handler(req: ReqLike, res: ResLike) {
+export default async function handler(req: ApiReqLike, res: ApiResLike) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const forwarded = req.headers['x-forwarded-for'];
-  const ip = Array.isArray(forwarded)
-    ? forwarded[0]
-    : forwarded?.split(',')[0]?.trim() || 'local';
+  const ip = extractClientIp(req.headers);
 
   if (isRateLimited(ip)) {
     return res
@@ -97,19 +74,17 @@ export default async function handler(req: ReqLike, res: ResLike) {
       .json({ error: 'Rate limit exceeded. Please wait a minute and try again.' });
   }
 
+  const input = parseJsonBodyWithLimit(req, res, MAX_REQUEST_BYTES);
+  if (!input) return;
+
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     return res.status(500).json({
-      error: 'Server is missing GEMINI_API_KEY environment variable.',
+      error: 'The AI coach is not configured on this server yet.',
     });
   }
 
   try {
-    const rawBody = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
-    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
-      return res.status(400).json({ error: 'Invalid request body.' });
-    }
-    const input = rawBody as Record<string, unknown>;
     if (typeof input.mode !== 'string' || !ALLOWED_MODES.has(input.mode)) {
       return res.status(400).json({ error: 'Invalid coach mode.' });
     }

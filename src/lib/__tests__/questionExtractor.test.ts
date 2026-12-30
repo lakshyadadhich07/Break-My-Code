@@ -7,6 +7,8 @@ import {
 } from '../questionExtractor';
 import {
   BUGGY_EXAMPLE_STATE,
+  BUGGY_JAVA_EXAMPLE_STATE,
+  BUGGY_LEETCODE_EXAMPLE_STATE,
   LANGUAGE_OPTIONS,
   getStarterCode,
 } from '../types';
@@ -87,5 +89,11 @@ describe('language options and starter templates', () => {
     expect(getStarterCode('java', 'student')).toContain('public class Main');
     expect(BUGGY_EXAMPLE_STATE.timeLimitSec).toBe(1);
     expect(BUGGY_EXAMPLE_STATE.mode).toBe('correct_code');
+    expect(BUGGY_JAVA_EXAMPLE_STATE.studentLang).toBe('java');
+    expect(BUGGY_JAVA_EXAMPLE_STATE.studentCode).toContain('public class Main');
+    expect(BUGGY_JAVA_EXAMPLE_STATE.demoTestPlan?.supported).toBe(true);
+    expect(BUGGY_LEETCODE_EXAMPLE_STATE.studentStyle).toBe('leetcode');
+    expect(BUGGY_LEETCODE_EXAMPLE_STATE.signatureConfirmed).toBe(true);
+    expect(BUGGY_LEETCODE_EXAMPLE_STATE.demoTestPlan?.supported).toBe(true);
   });
 });

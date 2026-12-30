@@ -74,6 +74,8 @@ import {
 import { extractQuestionDetails } from './lib/questionExtractor';
 import {
   BUGGY_EXAMPLE_STATE,
+  BUGGY_JAVA_EXAMPLE_STATE,
+  BUGGY_LEETCODE_EXAMPLE_STATE,
   type ProblemInputState,
   type SupportedLanguage,
   type TestPlan,
@@ -1942,15 +1944,21 @@ export function App() {
     await runBreakPipeline(inputState);
   };
 
-  const handleTryBuggyExample = () => {
+  const handleTryBuggyExample = (variant: 'python' | 'java' | 'leetcode' = 'python') => {
     runAbortRef.current?.abort();
     runAbortRef.current = null;
     setExtractError(null);
     setInputValidationError(null);
-    setInputState(BUGGY_EXAMPLE_STATE);
-    setActivePlan(BUGGY_EXAMPLE_STATE.demoTestPlan);
+    const chosen =
+      variant === 'java'
+        ? BUGGY_JAVA_EXAMPLE_STATE
+        : variant === 'leetcode'
+          ? BUGGY_LEETCODE_EXAMPLE_STATE
+          : BUGGY_EXAMPLE_STATE;
+    setInputState(chosen);
+    setActivePlan(chosen.demoTestPlan);
     setStep('break_it');
-    void runBreakPipeline(BUGGY_EXAMPLE_STATE);
+    void runBreakPipeline(chosen);
   };
 
   const handleRunSingleInput = async () => {
@@ -2177,7 +2185,7 @@ export function App() {
             onStartBreakIt={() => {
               void handleStartBreakIt();
             }}
-            onTryBuggyExample={handleTryBuggyExample}
+            onTryBuggyExample={(variant) => handleTryBuggyExample(variant)}
           />
         )}
 
@@ -2212,7 +2220,7 @@ export function App() {
                   className="btn btn-primary"
                   onClick={() => setStep('understand')}
                 >
-                  Understand results
+                  See report
                   <ArrowRight size={16} />
                 </button>
               )}
@@ -2462,7 +2470,7 @@ export function App() {
                 className="btn btn-primary"
                 onClick={() => setStep('add_code')}
               >
-                Test another solution
+                Test new code
                 <ArrowRight size={15} />
               </button>
             </div>

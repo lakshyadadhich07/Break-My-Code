@@ -37,8 +37,10 @@ export interface UnifiedTleAnalysis {
   maxN: number;
   timeLimitSec: number;
   bestFitModel: GrowthModelId | null;
+  empiricalFitLabel: string;
   modelFits: GrowthModelFit[];
   extrapolatedMaxMs: number | null;
+  extrapolatedRangeMs: [number, number] | null;
   empiricalRisk: TleRisk;
   empiricalConfidence: ConfidenceLevel;
   aiRisk: TleRisk;
@@ -519,6 +521,8 @@ export function computeUnifiedTleAnalysis(params: {
     .sort((a, b) => a.signalNrmse - b.signalNrmse);
 
   let bestFit: GrowthModelFit | null = null;
+  let empiricalFitLabel = 'Uncertain';
+  let extrapolatedRangeMs: [number, number] | null = null;
   let cannotSeparateReason: string | null = null;
 
   if (points.length >= 3 && spreadMs < MIN_SIGNAL_SPREAD_MS) {
@@ -530,12 +534,27 @@ export function computeUnifiedTleAnalysis(params: {
     const errorGap = second.signalNrmse - first.signalNrmse;
     const errorRatio = second.signalNrmse / Math.max(0.005, first.signalNrmse);
     if (errorGap < 0.035 && errorRatio < 1.8) {
-      cannotSeparateReason = `Measured timings cannot clearly separate ${first.id} from ${second.id}.`;
+      const pairIds = new Set([first.id, second.id]);
+      if (pairIds.has('O(n)') && pairIds.has('O(n log n)')) {
+        empiricalFitLabel = 'O(n) to O(n log n)';
+        if (first.predictedMaxMs !== null && second.predictedMaxMs !== null) {
+          extrapolatedRangeMs = [
+            Math.min(first.predictedMaxMs, second.predictedMaxMs),
+            Math.max(first.predictedMaxMs, second.predictedMaxMs),
+          ];
+        }
+        cannotSeparateReason =
+          'Measured timings fall in the O(n) to O(n log n) range and cannot cleanly separate those two.';
+      } else {
+        cannotSeparateReason = `Measured timings cannot clearly separate ${first.id} from ${second.id}.`;
+      }
     } else {
       bestFit = first;
+      empiricalFitLabel = first.id;
     }
   } else if (validFits.length === 1) {
     bestFit = validFits[0];
+    empiricalFitLabel = validFits[0].id;
   } else if (points.length >= 3 && spreadMs >= MIN_SIGNAL_SPREAD_MS) {
     cannotSeparateReason = 'None of the standard complexity curves fit the measured timings closely.';
   }
@@ -568,6 +587,11 @@ export function computeUnifiedTleAnalysis(params: {
     if (extrapolatedMaxMs >= limitMs * 0.9) empiricalRisk = 'likely_tle';
     else if (extrapolatedMaxMs >= limitMs * 0.45) empiricalRisk = 'risky';
     else empiricalRisk = 'likely_pass';
+  } else if (extrapolatedRangeMs !== null) {
+    const [loMs, hiMs] = extrapolatedRangeMs;
+    if (loMs >= limitMs * 0.9) empiricalRisk = 'likely_tle';
+    else if (hiMs < limitMs * 0.45) empiricalRisk = 'likely_pass';
+    else empiricalRisk = 'risky';
   } else if (bestFit?.id === 'O(2^n)' && maxN > 30) {
     empiricalRisk = 'likely_tle';
   }
@@ -679,8 +703,10 @@ export function computeUnifiedTleAnalysis(params: {
     maxN,
     timeLimitSec,
     bestFitModel: bestFit?.id ?? null,
+    empiricalFitLabel,
     modelFits,
     extrapolatedMaxMs,
+    extrapolatedRangeMs,
     empiricalRisk,
     empiricalConfidence,
     aiRisk,

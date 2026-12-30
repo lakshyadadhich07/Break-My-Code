@@ -1,10 +1,19 @@
 // Serverless endpoint to plan test generation, validation, and checking
 // from the problem's input format, output format, constraints, and code styles.
 
+import {
+  type ApiReqLike,
+  type ApiResLike,
+  createRateLimiter,
+  extractClientIp,
+  parseJsonBodyWithLimit,
+} from '../src/lib/apiSecurity.ts';
 import { fetchWithRetry } from '../src/lib/httpRetry.ts';
 
 const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 const MAX_FIELD_CHARS = 25_000;
+const MAX_REQUEST_BYTES = 128 * 1024;
+const isRateLimited = createRateLimiter(20, 60_000);
 
 const ALLOWED_PROFILES = new Set([
   'min',
@@ -62,35 +71,6 @@ Return ONLY valid JSON matching:
   "unsupportedReason": "",
   "ambiguities": []
 }`;
-
-const RATE_LIMIT_WINDOW_MS = 60_000;
-const RATE_LIMIT_MAX = 20;
-const ipHits = new Map<string, number[]>();
-
-function isRateLimited(ip: string): boolean {
-  const now = Date.now();
-  const timestamps = (ipHits.get(ip) || []).filter(
-    (t) => now - t < RATE_LIMIT_WINDOW_MS
-  );
-  if (timestamps.length >= RATE_LIMIT_MAX) {
-    ipHits.set(ip, timestamps);
-    return true;
-  }
-  timestamps.push(now);
-  ipHits.set(ip, timestamps);
-  return false;
-}
-
-interface ReqLike {
-  method?: string;
-  headers: Record<string, string | string[] | undefined>;
-  body?: unknown;
-}
-
-interface ResLike {
-  status: (code: number) => ResLike;
-  json: (data: unknown) => void;
-}
 
 function sanitizePlan(raw: unknown) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -171,15 +151,12 @@ function sanitizePlan(raw: unknown) {
   };
 }
 
-export default async function handler(req: ReqLike, res: ResLike) {
+export default async function handler(req: ApiReqLike, res: ApiResLike) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const forwarded = req.headers['x-forwarded-for'];
-  const ip = Array.isArray(forwarded)
-    ? forwarded[0]
-    : forwarded?.split(',')[0]?.trim() || 'local';
+  const ip = extractClientIp(req.headers);
 
   if (isRateLimited(ip)) {
     return res
@@ -187,26 +164,16 @@ export default async function handler(req: ReqLike, res: ResLike) {
       .json({ error: 'Too many requests. Wait a minute and try again.' });
   }
 
+  const body = parseJsonBodyWithLimit(req, res, MAX_REQUEST_BYTES);
+  if (!body) return;
+
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     return res.status(500).json({
       error:
-        'Test planning requires GEMINI_API_KEY on the server. Add it to .env, or click "Try a buggy example".',
+        'AI test planning is not configured on this server yet. Try one of the built-in buggy examples instead.',
     });
   }
-
-  let rawBody: unknown;
-  try {
-    rawBody = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
-  } catch {
-    return res.status(400).json({ error: 'Invalid JSON request body.' });
-  }
-
-  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
-    return res.status(400).json({ error: 'Request body must be a JSON object.' });
-  }
-
-  const body = rawBody as Record<string, unknown>;
   const inputFormatAndConstraints =
     typeof body.inputFormatAndConstraints === 'string'
       ? body.inputFormatAndConstraints.trim().slice(0, MAX_FIELD_CHARS)

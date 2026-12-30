@@ -158,7 +158,12 @@ export function SpeedLabPanel({
   );
 
   const sliderEstimate = useMemo(() => {
-    if (sliderN === maxConstraintN) return unified.extrapolatedMaxMs;
+    if (sliderN === maxConstraintN) {
+      return {
+        single: unified.extrapolatedMaxMs,
+        range: unified.extrapolatedRangeMs,
+      };
+    }
     const sliderAnalysis = computeUnifiedTleAnalysis({
       points,
       maxN: sliderN,
@@ -170,11 +175,15 @@ export function SpeedLabPanel({
       failsCorrectness,
       aiAnalysis,
     });
-    return sliderAnalysis.extrapolatedMaxMs;
+    return {
+      single: sliderAnalysis.extrapolatedMaxMs,
+      range: sliderAnalysis.extrapolatedRangeMs,
+    };
   }, [
     sliderN,
     maxConstraintN,
     unified.extrapolatedMaxMs,
+    unified.extrapolatedRangeMs,
     points,
     timeLimitSec,
     language,
@@ -303,9 +312,12 @@ export function SpeedLabPanel({
   };
 
   const badge = tleRiskBadge(unified.finalVerdict, unified.speedOnly);
+  const isLinearLogLinearRange = unified.empiricalFitLabel === 'O(n) to O(n log n)';
   const fittingModels = unified.bestFitModel
     ? unified.modelFits.filter((fit) => fit.fitsData && fit.id === unified.bestFitModel)
-    : unified.modelFits.filter((fit) => fit.fitsData);
+    : isLinearLogLinearRange
+      ? []
+      : unified.modelFits.filter((fit) => fit.fitsData);
   const limitMs = Math.round(timeLimitSec * 1000);
   const maxY = Math.max(
     limitMs * 1.15,
@@ -406,9 +418,15 @@ export function SpeedLabPanel({
           {(unified.modelFits.length > 0 || unified.cannotSeparateReason) && (
             <div className="complexity-fits-row">
               <span className="detect-pill">
-                Empirical fit: {unified.bestFitModel ?? 'Uncertain'} (confidence:{' '}
+                Empirical fit: {unified.empiricalFitLabel} (confidence:{' '}
                 {unified.bestFitModel ? unified.empiricalConfidence : 'low'})
               </span>
+              {isLinearLogLinearRange && unified.extrapolatedRangeMs && (
+                <span className="detect-pill">
+                  O(n) to O(n log n) @ max: {unified.extrapolatedRangeMs[0].toLocaleString()}–
+                  {unified.extrapolatedRangeMs[1].toLocaleString()} ms
+                </span>
+              )}
               {fittingModels.map((fit) => (
                 <span key={fit.id} className="detect-pill">
                   {fit.id} @ max:{' '}
@@ -525,7 +543,11 @@ export function SpeedLabPanel({
                 Extrapolated Time ({sliderN.toLocaleString()})
               </div>
               <div style={{ fontSize: '1.3rem', fontWeight: 700 }}>
-                {sliderEstimate !== null ? `${sliderEstimate.toLocaleString()} ms` : '—'}
+                {sliderEstimate.range
+                  ? `${sliderEstimate.range[0].toLocaleString()}–${sliderEstimate.range[1].toLocaleString()} ms`
+                  : sliderEstimate.single !== null
+                    ? `${sliderEstimate.single.toLocaleString()} ms`
+                    : '—'}
               </div>
             </div>
             <div>
